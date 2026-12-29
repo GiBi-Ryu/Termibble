@@ -130,13 +130,22 @@ fn every_state_frame_and_tier_renders_with_width_one_glyphs_and_fixed_footprint(
 
                 let min_x = positions.iter().map(|(x, _)| *x).min().unwrap();
                 let max_x = positions.iter().map(|(x, _)| *x).max().unwrap();
-                let min_y = positions.iter().map(|(_, y)| *y).min().unwrap();
                 let max_y = positions.iter().map(|(_, y)| *y).max().unwrap();
+                if tier == SpriteTier::Minimal {
+                    assert_eq!(min_x, origin_x);
+                } else {
+                    let expected_center = origin_x * 2 + footprint_width - 1;
+                    let actual_center = min_x + max_x;
+                    assert!(
+                        actual_center.abs_diff(expected_center) <= 1,
+                        "horizontal anchor center drifted for {state:?} {tier:?} frame {frame_index}"
+                    );
+                }
                 assert_eq!(
-                    min_x, origin_x,
-                    "horizontal anchor must remain consistent for {state:?} {tier:?} frame {frame_index}"
+                    max_y,
+                    footprint_height - 1,
+                    "bottom paw baseline must align to the last row for {state:?} {tier:?} frame {frame_index}"
                 );
-                assert_eq!(min_y, 0);
                 assert!(max_x < origin_x + footprint_width);
                 assert!(max_y < footprint_height);
             }
@@ -169,7 +178,7 @@ fn every_animated_tier_has_visibly_distinct_frames() {
 }
 
 #[test]
-fn waiting_input_renders_distinct_question_and_bang_indicators() {
+fn waiting_input_and_error_share_baked_waiting_frames_without_runtime_overlay() {
     let input_state = PetState::WaitingInput {
         kind: AlertKind::Input,
     };
@@ -177,50 +186,82 @@ fn waiting_input_renders_distinct_question_and_bang_indicators() {
         kind: AlertKind::Error,
     };
 
+    for frame_index in 0..frame_count(input_state) {
+        let input_standard = standard_grid(input_state, frame_index).unwrap();
+        let error_standard = standard_grid(error_state, frame_index).unwrap();
+        assert_eq!(input_standard, error_standard);
+        assert!(input_standard.tokens().contains(&PixelToken::Golden));
+
+        let input_compact = compact_grid(input_state, frame_index).unwrap();
+        let error_compact = compact_grid(error_state, frame_index).unwrap();
+        assert_eq!(input_compact, error_compact);
+        assert!(input_compact.tokens().contains(&PixelToken::Golden));
+
+        let input_badge = minimal_badge(input_state, frame_index).unwrap();
+        let error_badge = minimal_badge(error_state, frame_index).unwrap();
+        assert_eq!(input_badge, error_badge);
+        assert!(input_badge.starts_with("[?]"));
+        assert!(!input_badge.contains('!'));
+    }
+
     for (tier, width, height) in [
         (SpriteTier::Standard, 28_u16, 8_u16),
         (SpriteTier::Compact, 20, 6),
         (SpriteTier::Minimal, 16, 3),
     ] {
-        let input = EmberSprite::new(input_state, 0, tier, ColorTier::TrueColor).unwrap();
-        let error = EmberSprite::new(error_state, 0, tier, ColorTier::TrueColor).unwrap();
-        let input_buffer = render_sprite(width, height, Rect::new(0, 0, width, height), &input);
-        let error_buffer = render_sprite(width, height, Rect::new(0, 0, width, height), &error);
-
-        let input_plain = input.serialize_rows_plain().join("\n");
-        let error_plain = error.serialize_rows_plain().join("\n");
-        assert!(input_plain.contains('?'));
-        assert!(!input_plain.contains('!'));
-        assert!(error_plain.contains('!'));
-        assert!(!error_plain.contains('?'));
-
-        if let Some((indicator_x, indicator_y)) = input.frame().indicator_cell() {
-            let origin_x = 2;
-            let x = origin_x + indicator_x;
-            let position = Position::new(x, indicator_y);
-            assert_eq!(input_buffer[position].symbol(), "?");
-            assert_eq!(error_buffer[position].symbol(), "!");
-            assert_eq!(input_buffer[position].fg, Color::Rgb(0xFF, 0xD1, 0x66));
-            assert_eq!(error_buffer[position].fg, Color::Rgb(0xFF, 0x5A, 0x36));
-            assert_eq!(input_buffer[position].bg, Color::Reset);
-            assert_eq!(error_buffer[position].bg, Color::Reset);
-
-            match tier {
-                SpriteTier::Standard => assert!((17..=19).contains(&indicator_x)),
-                SpriteTier::Compact => assert!((10..=11).contains(&indicator_x)),
-                SpriteTier::Minimal | SpriteTier::Hidden => {}
-            }
-        }
-
         for frame_index in 0..frame_count(input_state) {
             let input_frame =
                 EmberSprite::new(input_state, frame_index, tier, ColorTier::TrueColor).unwrap();
             let error_frame =
                 EmberSprite::new(error_state, frame_index, tier, ColorTier::TrueColor).unwrap();
-            assert_ne!(
+            assert!(input_frame.frame().indicator.is_none());
+            assert!(input_frame.frame().indicator_cell().is_none());
+            assert_eq!(
                 input_frame.serialize_rows_plain(),
                 error_frame.serialize_rows_plain()
             );
+            assert_eq!(
+                input_frame.serialize_rows_ansi(),
+                error_frame.serialize_rows_ansi()
+            );
+
+            let input_buffer =
+                render_sprite(width, height, Rect::new(0, 0, width, height), &input_frame);
+            let error_buffer =
+                render_sprite(width, height, Rect::new(0, 0, width, height), &error_frame);
+            for (input_cell, error_cell) in
+                input_buffer.content().iter().zip(error_buffer.content())
+            {
+                assert_eq!(input_cell.symbol(), error_cell.symbol());
+                assert_eq!(input_cell.fg, error_cell.fg);
+                assert_eq!(input_cell.bg, error_cell.bg);
+            }
+
+            if matches!(tier, SpriteTier::Standard | SpriteTier::Compact) {
+                for cell in input_buffer.content() {
+                    assert!(
+                        matches!(cell.symbol(), " " | "▀" | "▄" | "█"),
+                        "baked sprite must not receive a runtime ?/! overlay glyph"
+                    );
+                }
+            } else {
+                let input_plain = input_frame.serialize_rows_plain().join("\n");
+                assert!(input_plain.contains("[?]"));
+                assert!(!input_plain.contains('!'));
+            }
+        }
+
+        if matches!(tier, SpriteTier::Standard | SpriteTier::Compact) {
+            let input_no_color =
+                EmberSprite::new(input_state, 0, tier, ColorTier::NoColor).unwrap();
+            let error_no_color =
+                EmberSprite::new(error_state, 0, tier, ColorTier::NoColor).unwrap();
+            let input_plain = input_no_color.serialize_rows_plain().join("\n");
+            let error_plain = error_no_color.serialize_rows_plain().join("\n");
+            assert_eq!(input_plain, error_plain);
+            assert!(input_plain.contains('*'));
+            assert!(!input_plain.contains('?'));
+            assert!(!input_plain.contains('!'));
         }
     }
 }
@@ -230,8 +271,11 @@ fn pixel_palette_matches_all_color_tiers_and_no_color_ascii_mapping() {
     let true_color_cases = [
         (PixelToken::Transparent, Color::Reset),
         (PixelToken::Orange, Color::Rgb(0xF8, 0x49, 0x0F)),
+        (PixelToken::OrangeShadow, Color::Rgb(0xD6, 0x3A, 0x0C)),
         (PixelToken::Cream, Color::Rgb(0xFF, 0xF3, 0xE0)),
+        (PixelToken::CreamShadow, Color::Rgb(0xF6, 0xC7, 0x8D)),
         (PixelToken::Charcoal, Color::Rgb(0x2B, 0x25, 0x23)),
+        (PixelToken::Brown, Color::Rgb(0x4B, 0x30, 0x29)),
         (PixelToken::Golden, Color::Rgb(0xFF, 0xD1, 0x66)),
         (PixelToken::Red, Color::Rgb(0xFF, 0x5A, 0x36)),
     ];
@@ -243,8 +287,11 @@ fn pixel_palette_matches_all_color_tiers_and_no_color_ascii_mapping() {
     let ansi256_cases = [
         (PixelToken::Transparent, Color::Reset),
         (PixelToken::Orange, Color::Indexed(202)),
+        (PixelToken::OrangeShadow, Color::Indexed(166)),
         (PixelToken::Cream, Color::Indexed(230)),
+        (PixelToken::CreamShadow, Color::Indexed(223)),
         (PixelToken::Charcoal, Color::Indexed(235)),
+        (PixelToken::Brown, Color::Indexed(238)),
         (PixelToken::Golden, Color::Indexed(221)),
         (PixelToken::Red, Color::Indexed(203)),
     ];
@@ -255,8 +302,11 @@ fn pixel_palette_matches_all_color_tiers_and_no_color_ascii_mapping() {
     let ansi16_cases = [
         (PixelToken::Transparent, Color::Reset),
         (PixelToken::Orange, Color::LightRed),
+        (PixelToken::OrangeShadow, Color::Red),
         (PixelToken::Cream, Color::White),
+        (PixelToken::CreamShadow, Color::Yellow),
         (PixelToken::Charcoal, Color::DarkGray),
+        (PixelToken::Brown, Color::Gray),
         (PixelToken::Golden, Color::LightYellow),
         (PixelToken::Red, Color::LightRed),
     ];
@@ -270,21 +320,28 @@ fn pixel_palette_matches_all_color_tiers_and_no_color_ascii_mapping() {
 
     let ascii_chars = [
         PixelToken::Orange.no_color_char(),
+        PixelToken::OrangeShadow.no_color_char(),
         PixelToken::Cream.no_color_char(),
+        PixelToken::CreamShadow.no_color_char(),
         PixelToken::Charcoal.no_color_char(),
+        PixelToken::Brown.no_color_char(),
         PixelToken::Golden.no_color_char(),
         PixelToken::Red.no_color_char(),
     ];
     let mut sorted = ascii_chars.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    assert_eq!(sorted.len(), 5);
+    assert_eq!(sorted.len(), 8);
     assert_eq!(PixelToken::Transparent.no_color_char(), ' ');
     assert_eq!(PixelToken::Orange.no_color_char(), '#');
+    assert_eq!(PixelToken::OrangeShadow.no_color_char(), '@');
     assert_eq!(PixelToken::Cream.no_color_char(), '.');
+    assert_eq!(PixelToken::CreamShadow.no_color_char(), ':');
     assert_eq!(PixelToken::Charcoal.no_color_char(), 'o');
+    assert_eq!(PixelToken::Brown.no_color_char(), '_');
     assert_eq!(PixelToken::Golden.no_color_char(), '*');
     assert_eq!(PixelToken::Red.no_color_char(), '!');
+    assert_eq!(PixelToken::ALL.len(), 9);
 }
 
 #[test]
@@ -423,10 +480,12 @@ fn rendered_styles_and_serializers_respect_each_color_tier() {
 
     for expected in [
         Color::Rgb(0xF8, 0x49, 0x0F),
+        Color::Rgb(0xD6, 0x3A, 0x0C),
         Color::Rgb(0xFF, 0xF3, 0xE0),
+        Color::Rgb(0xF6, 0xC7, 0x8D),
         Color::Rgb(0x2B, 0x25, 0x23),
+        Color::Rgb(0x4B, 0x30, 0x29),
         Color::Rgb(0xFF, 0xD1, 0x66),
-        Color::Rgb(0xFF, 0x5A, 0x36),
     ] {
         assert!(
             buffer_contains_color(&completed_buffer, expected)
@@ -471,10 +530,12 @@ fn rendered_styles_and_serializers_respect_each_color_tier() {
     let buffer_256_failed = render_sprite(28, 8, Rect::new(0, 0, 28, 8), &failed_256);
     for expected in [
         Color::Indexed(202),
+        Color::Indexed(166),
         Color::Indexed(230),
+        Color::Indexed(223),
         Color::Indexed(235),
+        Color::Indexed(238),
         Color::Indexed(221),
-        Color::Indexed(203),
     ] {
         assert!(
             buffer_contains_color(&buffer_256_completed, expected)
@@ -503,8 +564,11 @@ fn rendered_styles_and_serializers_respect_each_color_tier() {
     let buffer_16_failed = render_sprite(28, 8, Rect::new(0, 0, 28, 8), &failed_16);
     for expected in [
         Color::LightRed,
+        Color::Red,
         Color::White,
+        Color::Yellow,
         Color::DarkGray,
+        Color::Gray,
         Color::LightYellow,
     ] {
         assert!(
@@ -555,11 +619,19 @@ fn rendered_styles_and_serializers_respect_each_color_tier() {
     let completed_plain = completed_no_color.serialize_rows_plain().join("\n");
     let input_plain = input_no_color.serialize_rows_plain().join("\n");
     let error_plain = error_no_color.serialize_rows_plain().join("\n");
+    assert_eq!(input_plain, error_plain);
     assert!(completed_plain.contains('#'));
     assert!(completed_plain.contains('.'));
     assert!(completed_plain.contains('o'));
-    assert!(input_plain.contains('?'));
-    assert!(error_plain.contains('!'));
+    let all_plain = format!("{completed_plain}\n{input_plain}");
+    for character in ['@', ':', '_', '*'] {
+        assert!(
+            all_plain.contains(character),
+            "NoColor ASCII output should preserve baked palette detail '{character}'"
+        );
+    }
+    assert!(!input_plain.contains('?'));
+    assert!(!input_plain.contains('!'));
     assert!(
         !completed_plain.contains('▀')
             && !completed_plain.contains('▄')
@@ -633,13 +705,13 @@ fn widget_honors_indent_and_clips_to_area_and_buffer_bounds() {
     )
     .unwrap();
 
-    let offset_area = Rect::new(5, 2, 25, 7);
-    let buffer = render_sprite(40, 12, offset_area, &sprite);
-    let positions = non_default_positions(&buffer);
-    assert_eq!(positions.iter().map(|(x, _)| *x).min(), Some(7));
-    assert_eq!(positions.iter().map(|(_, y)| *y).min(), Some(2));
-    for &(x, y) in &positions {
-        assert!(offset_area.contains(Position::new(x, y)));
+    let wide_area = Rect::new(5, 2, 25, 7);
+    let wide_buffer = render_sprite(40, 12, wide_area, &sprite);
+    let wide_positions = non_default_positions(&wide_buffer);
+    let wide_min_x = wide_positions.iter().map(|(x, _)| *x).min().unwrap();
+    assert!(wide_min_x >= 7);
+    for &(x, y) in &wide_positions {
+        assert!(wide_area.contains(Position::new(x, y)));
         assert!((7..27).contains(&x));
         assert!((2..7).contains(&y));
     }
@@ -647,16 +719,17 @@ fn widget_honors_indent_and_clips_to_area_and_buffer_bounds() {
     for y in full_area.y..full_area.bottom() {
         for x in full_area.x..full_area.right() {
             let position = Position::new(x, y);
-            if !offset_area.contains(position) {
-                assert!(is_default_cell(&buffer[position]));
+            if !wide_area.contains(position) {
+                assert!(is_default_cell(&wide_buffer[position]));
             }
         }
     }
 
-    let tight_area = Rect::new(3, 1, 18, 6);
-    let tight_buffer = render_sprite(30, 8, tight_area, &sprite);
+    let tight_area = Rect::new(5, 2, 18, 7);
+    let tight_buffer = render_sprite(40, 12, tight_area, &sprite);
     let tight_positions = non_default_positions(&tight_buffer);
-    assert_eq!(tight_positions.iter().map(|(x, _)| *x).min(), Some(3));
+    let tight_min_x = tight_positions.iter().map(|(x, _)| *x).min().unwrap();
+    assert_eq!(wide_min_x, tight_min_x + 2);
     for &(x, y) in &tight_positions {
         assert!(tight_area.contains(Position::new(x, y)));
     }
@@ -672,6 +745,8 @@ fn widget_honors_indent_and_clips_to_area_and_buffer_bounds() {
 
 #[test]
 fn frame_grids_match_dimensions_reserve_indicator_columns_and_align_with_scheduler() {
+    let mut seen_standard_tokens = Vec::new();
+
     for state in all_states() {
         assert_eq!(
             frame_count(state),
@@ -692,8 +767,14 @@ fn frame_grids_match_dimensions_reserve_indicator_columns_and_align_with_schedul
                 }
             }
 
+            assert!(standard.tokens().contains(&PixelToken::Orange));
             assert!(standard.tokens().contains(&PixelToken::Cream));
-            assert!((0..standard.height()).any(|y| standard.get(16, y) == PixelToken::Charcoal));
+            assert!(standard.tokens().contains(&PixelToken::Charcoal));
+            for token in standard.tokens() {
+                if !seen_standard_tokens.contains(token) {
+                    seen_standard_tokens.push(*token);
+                }
+            }
 
             let compact = compact_grid(state, frame_index).unwrap();
             assert_eq!((compact.width(), compact.height()), (12, 6));
@@ -704,6 +785,17 @@ fn frame_grids_match_dimensions_reserve_indicator_columns_and_align_with_schedul
                 ));
             }
 
+            for tier in [
+                SpriteTier::Standard,
+                SpriteTier::Compact,
+                SpriteTier::Minimal,
+                SpriteTier::Hidden,
+            ] {
+                let ember_frame = frame(state, tier, frame_index).unwrap();
+                assert!(ember_frame.indicator.is_none());
+                assert!(ember_frame.indicator_cell().is_none());
+            }
+
             let badge = minimal_badge(state, frame_index).unwrap();
             assert!(badge.len() <= MINIMAL_CELL_WIDTH as usize);
             assert!(badge.is_ascii());
@@ -712,6 +804,59 @@ fn frame_grids_match_dimensions_reserve_indicator_columns_and_align_with_schedul
             assert_eq!((hidden.grid.width(), hidden.grid.height()), (0, 0));
             assert!(hidden.badge.is_none());
         }
+    }
+
+    for shading_token in [
+        PixelToken::OrangeShadow,
+        PixelToken::CreamShadow,
+        PixelToken::Brown,
+        PixelToken::Golden,
+    ] {
+        assert!(
+            seen_standard_tokens.contains(&shading_token),
+            "baked palette detail {shading_token:?} should appear in Standard frames"
+        );
+    }
+
+    for frame_index in 0..frame_count(PetState::Idle) {
+        let grid = standard_grid(PetState::Idle, frame_index).unwrap();
+        if frame_index >= 2 {
+            assert!(grid.tokens().contains(&PixelToken::Golden));
+        }
+    }
+    for frame_index in 0..frame_count(PetState::Completed) {
+        assert!(
+            standard_grid(PetState::Completed, frame_index)
+                .unwrap()
+                .tokens()
+                .contains(&PixelToken::Golden)
+        );
+    }
+    for frame_index in 0..frame_count(PetState::WaitingInput {
+        kind: AlertKind::Input,
+    }) {
+        assert!(
+            standard_grid(
+                PetState::WaitingInput {
+                    kind: AlertKind::Input,
+                },
+                frame_index
+            )
+            .unwrap()
+            .tokens()
+            .contains(&PixelToken::Golden)
+        );
+        assert!(
+            compact_grid(
+                PetState::WaitingInput {
+                    kind: AlertKind::Error,
+                },
+                frame_index
+            )
+            .unwrap()
+            .tokens()
+            .contains(&PixelToken::Golden)
+        );
     }
 }
 

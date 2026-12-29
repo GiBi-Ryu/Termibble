@@ -7,7 +7,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 use ratatui::widgets::Widget;
 
-use crate::core_state::{AlertKind, PetState};
+use crate::core_state::PetState;
 pub use capability::{
     ColorTier, HostPlatform, TerminalCapabilities, TerminalEnv, detect_capabilities,
     detect_capabilities_with_env, detect_color_tier, detect_color_tier_with_env,
@@ -148,11 +148,6 @@ impl EmberSprite {
     fn render_pixel_cells(&self) -> Vec<Vec<StyledCell>> {
         let grid = &self.frame.grid;
         let cell_height = grid.height() / 2;
-        let indicator_cell = self.frame.indicator_cell();
-        let indicator_token = self.frame.indicator.map(|kind| match kind {
-            AlertKind::Input => PixelToken::Golden,
-            AlertKind::Error => PixelToken::Red,
-        });
 
         let mut rows = Vec::with_capacity(cell_height);
         for cell_y in 0..cell_height {
@@ -160,19 +155,7 @@ impl EmberSprite {
             for x in 0..grid.width() {
                 let top = grid.get(x, cell_y.saturating_mul(2));
                 let bottom = grid.get(x, cell_y.saturating_mul(2).saturating_add(1));
-                let mut cell = pack_pixel_pair(top, bottom, self.color_tier);
-
-                if indicator_cell == Some((x as u16, cell_y as u16))
-                    && let (Some(kind), Some(token)) = (self.frame.indicator, indicator_token)
-                {
-                    cell = StyledCell::new(
-                        kind.glyph().to_string(),
-                        token.color(self.color_tier),
-                        Color::Reset,
-                    );
-                }
-
-                row.push(cell);
+                row.push(pack_pixel_pair(top, bottom, self.color_tier));
             }
             rows.push(row);
         }
@@ -242,12 +225,7 @@ impl Widget for &EmberSprite {
 
 fn minimal_accent(state: PetState) -> PixelToken {
     match state {
-        PetState::WaitingInput {
-            kind: AlertKind::Input,
-        } => PixelToken::Golden,
-        PetState::WaitingInput {
-            kind: AlertKind::Error,
-        } => PixelToken::Red,
+        PetState::WaitingInput { .. } => PixelToken::Golden,
         _ => PixelToken::Orange,
     }
 }
@@ -282,11 +260,12 @@ fn ansi_foreground(color: Color) -> Option<String> {
         Color::Rgb(red, green, blue) => Some(format!("\x1b[38;2;{red};{green};{blue}m")),
         Color::Indexed(index) => Some(format!("\x1b[38;5;{index}m")),
         Color::LightRed => Some("\x1b[91m".to_owned()),
-        Color::White => Some("\x1b[37m".to_owned()),
-        Color::DarkGray => Some("\x1b[90m".to_owned()),
-        Color::LightYellow => Some("\x1b[93m".to_owned()),
         Color::Red => Some("\x1b[31m".to_owned()),
         Color::Yellow => Some("\x1b[33m".to_owned()),
+        Color::Gray => Some("\x1b[37m".to_owned()),
+        Color::White => Some("\x1b[97m".to_owned()),
+        Color::DarkGray => Some("\x1b[90m".to_owned()),
+        Color::LightYellow => Some("\x1b[93m".to_owned()),
         Color::Black => Some("\x1b[30m".to_owned()),
         _ => Some("\x1b[39m".to_owned()),
     }
@@ -298,11 +277,12 @@ fn ansi_background(color: Color) -> Option<String> {
         Color::Rgb(red, green, blue) => Some(format!("\x1b[48;2;{red};{green};{blue}m")),
         Color::Indexed(index) => Some(format!("\x1b[48;5;{index}m")),
         Color::LightRed => Some("\x1b[101m".to_owned()),
-        Color::White => Some("\x1b[47m".to_owned()),
-        Color::DarkGray => Some("\x1b[100m".to_owned()),
-        Color::LightYellow => Some("\x1b[103m".to_owned()),
         Color::Red => Some("\x1b[41m".to_owned()),
         Color::Yellow => Some("\x1b[43m".to_owned()),
+        Color::Gray => Some("\x1b[47m".to_owned()),
+        Color::White => Some("\x1b[107m".to_owned()),
+        Color::DarkGray => Some("\x1b[100m".to_owned()),
+        Color::LightYellow => Some("\x1b[103m".to_owned()),
         Color::Black => Some("\x1b[40m".to_owned()),
         _ => Some("\x1b[49m".to_owned()),
     }

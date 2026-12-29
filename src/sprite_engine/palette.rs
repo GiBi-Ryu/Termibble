@@ -6,18 +6,24 @@ use crate::sprite_engine::capability::ColorTier;
 pub enum PixelToken {
     Transparent,
     Orange,
+    OrangeShadow,
     Cream,
+    CreamShadow,
     Charcoal,
+    Brown,
     Golden,
     Red,
 }
 
 impl PixelToken {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Transparent,
         Self::Orange,
+        Self::OrangeShadow,
         Self::Cream,
+        Self::CreamShadow,
         Self::Charcoal,
+        Self::Brown,
         Self::Golden,
         Self::Red,
     ];
@@ -26,8 +32,11 @@ impl PixelToken {
         match ch {
             'T' => Some(Self::Transparent),
             'O' => Some(Self::Orange),
+            'D' => Some(Self::OrangeShadow),
             'C' => Some(Self::Cream),
+            'S' => Some(Self::CreamShadow),
             'K' => Some(Self::Charcoal),
+            'B' => Some(Self::Brown),
             'Y' => Some(Self::Golden),
             'R' => Some(Self::Red),
             _ => None,
@@ -38,8 +47,11 @@ impl PixelToken {
         match self {
             Self::Transparent => 'T',
             Self::Orange => 'O',
+            Self::OrangeShadow => 'D',
             Self::Cream => 'C',
+            Self::CreamShadow => 'S',
             Self::Charcoal => 'K',
+            Self::Brown => 'B',
             Self::Golden => 'Y',
             Self::Red => 'R',
         }
@@ -50,24 +62,33 @@ impl PixelToken {
             ColorTier::TrueColor => match self {
                 Self::Transparent => Color::Reset,
                 Self::Orange => Color::Rgb(0xF8, 0x49, 0x0F),
+                Self::OrangeShadow => Color::Rgb(0xD6, 0x3A, 0x0C),
                 Self::Cream => Color::Rgb(0xFF, 0xF3, 0xE0),
+                Self::CreamShadow => Color::Rgb(0xF6, 0xC7, 0x8D),
                 Self::Charcoal => Color::Rgb(0x2B, 0x25, 0x23),
+                Self::Brown => Color::Rgb(0x4B, 0x30, 0x29),
                 Self::Golden => Color::Rgb(0xFF, 0xD1, 0x66),
                 Self::Red => Color::Rgb(0xFF, 0x5A, 0x36),
             },
             ColorTier::Ansi256 => match self {
                 Self::Transparent => Color::Reset,
                 Self::Orange => Color::Indexed(202),
+                Self::OrangeShadow => Color::Indexed(166),
                 Self::Cream => Color::Indexed(230),
+                Self::CreamShadow => Color::Indexed(223),
                 Self::Charcoal => Color::Indexed(235),
+                Self::Brown => Color::Indexed(238),
                 Self::Golden => Color::Indexed(221),
                 Self::Red => Color::Indexed(203),
             },
             ColorTier::Ansi16 => match self {
                 Self::Transparent => Color::Reset,
                 Self::Orange | Self::Red => Color::LightRed,
+                Self::OrangeShadow => Color::Red,
                 Self::Cream => Color::White,
+                Self::CreamShadow => Color::Yellow,
                 Self::Charcoal => Color::DarkGray,
+                Self::Brown => Color::Gray,
                 Self::Golden => Color::LightYellow,
             },
             ColorTier::NoColor => Color::Reset,
@@ -78,8 +99,11 @@ impl PixelToken {
         match self {
             Self::Transparent => ' ',
             Self::Orange => '#',
+            Self::OrangeShadow => '@',
             Self::Cream => '.',
+            Self::CreamShadow => ':',
             Self::Charcoal => 'o',
+            Self::Brown => '_',
             Self::Golden => '*',
             Self::Red => '!',
         }
