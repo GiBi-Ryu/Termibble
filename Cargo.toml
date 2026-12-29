@@ -1,0 +1,23 @@
+[package]
+name = "termibble"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Local-first terminal companion for AI coding agents"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+crossterm = "0.29.0"
+notify = "8.2.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.55", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+
+[lints.cargo]
+# Phase 1 declares the full PRD-locked dependency set before later-phase modules use them.
+unused_dependencies = "allow"
+# Keep the manifest quiet on Cargo versions that do not yet recognize that lint.
+unknown_lints = "allow"
