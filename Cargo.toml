@@ -21,3 +21,11 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 unused_dependencies = "allow"
 # Keep the manifest quiet on Cargo versions that do not yet recognize that lint.
 unknown_lints = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# Strip debug symbols for a lean single binary. Panic unwinding remains enabled
+# so RAII terminal/panic-hook restoration always runs before process exit.
+strip = "symbols"

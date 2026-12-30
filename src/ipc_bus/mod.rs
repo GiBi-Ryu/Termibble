@@ -34,7 +34,7 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_millis(10);
 pub const DEFAULT_SERVER_READ_TIMEOUT: Duration = Duration::from_millis(250);
 pub const DEFAULT_CONNECTION_DEADLINE: Duration = Duration::from_millis(1_000);
-pub const DEFAULT_SERVER_POLL_INTERVAL: Duration = Duration::from_millis(5);
+pub const DEFAULT_SERVER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const DEFAULT_JSONL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
 

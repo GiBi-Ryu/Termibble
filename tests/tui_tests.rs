@@ -448,7 +448,9 @@ fn idle_and_completed_timer_ticks_only_mark_dirty_when_needed() {
     clock.advance(100);
     assert!(!idle.advance(&clock));
     assert!(!idle.is_dirty());
-    assert!(idle.next_wakeup_delay_ms(clock.now_unix_ms()) <= 25);
+    assert!(
+        idle.next_wakeup_delay_ms(clock.now_unix_ms()) <= termibble::tui_shell::DEFAULT_MAX_POLL_MS
+    );
 
     let timer_clock = MockClock::new(0);
     let mut completed = test_controller(TuiMode::Watch, true);

@@ -48,7 +48,10 @@ pub use transcript::{
     DEFAULT_TRANSCRIPT_CAPACITY, MAX_TRANSCRIPT_LINE_CHARS, TranscriptBuffer, sanitize_text,
 };
 
-pub const DEFAULT_MAX_POLL_MS: u64 = 25;
+/// Maximum time the TUI waits for terminal input before checking IPC/timers.
+/// 100 ms keeps alerts well under the 250 ms PRD budget while keeping idle
+/// wakeups low (10/sec) for the <0.5% idle CPU budget.
+pub const DEFAULT_MAX_POLL_MS: u64 = 100;
 pub const CTRL_C_EXIT_CODE: i32 = 130;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

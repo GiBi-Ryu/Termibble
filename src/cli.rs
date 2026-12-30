@@ -113,7 +113,14 @@ pub enum Command {
         stdout: Option<StdoutMode>,
     },
     /// Report terminal, agent, and IPC diagnostics.
-    Doctor,
+    Doctor {
+        /// Override the sessions root directory used for diagnostics.
+        #[arg(long = "runtime-dir", value_name = "DIR")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON diagnostics.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -433,7 +440,7 @@ mod tests {
         assert!(!parsed.cli.compact);
         assert!(!parsed.cli.reduced_motion);
         assert_eq!(parsed.cli.ipc, IpcMode::Both);
-        assert!(matches!(parsed.cli.command, Command::Doctor));
+        assert!(matches!(parsed.cli.command, Command::Doctor { .. }));
     }
 
     #[test]
@@ -671,5 +678,21 @@ ipc = "jsonl"
         let parsed = ParsedCli::try_parse_from(["termibble", "--color", "256", "doctor"])
             .expect("valid color value");
         assert_eq!(parsed.cli.color, ColorMode::Ansi256);
+
+        let doctor = ParsedCli::try_parse_from([
+            "termibble",
+            "doctor",
+            "--json",
+            "--runtime-dir",
+            "doctor-root",
+        ])
+        .expect("valid doctor flags");
+        match doctor.cli.command {
+            Command::Doctor { runtime_dir, json } => {
+                assert_eq!(runtime_dir, Some(PathBuf::from("doctor-root")));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

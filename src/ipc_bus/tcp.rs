@@ -157,12 +157,16 @@ fn accept_loop(
                 prune_finished(&workers);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                prune_finished(&workers);
+                if active_workers.load(Ordering::SeqCst) > 0 {
+                    prune_finished(&workers);
+                }
                 thread::sleep(poll_interval);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
-                prune_finished(&workers);
+                if active_workers.load(Ordering::SeqCst) > 0 {
+                    prune_finished(&workers);
+                }
                 thread::sleep(poll_interval);
             }
         }

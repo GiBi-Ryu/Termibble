@@ -10,6 +10,7 @@ use termibble::cli::{
     StdoutMode, WatchAgent, load_config_file,
 };
 use termibble::core_state::{AgentSource, AlertKind};
+use termibble::doctor::{DoctorEnvironment, render_human, render_json, run_doctor};
 use termibble::ipc_bus::TransportMode;
 use termibble::ipc_bus::emit::{
     EmitOptions, MAX_HOOK_STDIN_BYTES, build_direct_event, debug_enabled_from_env, emit_event,
@@ -106,8 +107,25 @@ fn run() -> Result<i32, Box<dyn Error>> {
             runtime_dir,
             args,
         } => run_codex_command(agent, session, runtime_dir, args, &resolved),
-        Command::Doctor => Ok(0),
+        Command::Doctor { runtime_dir, json } => run_doctor_command(runtime_dir, json, &resolved),
     }
+}
+
+fn run_doctor_command(
+    runtime_dir: Option<PathBuf>,
+    json: bool,
+    resolved: &ResolvedConfig,
+) -> Result<i32, Box<dyn Error>> {
+    let environment =
+        DoctorEnvironment::from_process(runtime_dir, resolved.color, resolved.compact);
+    let report = run_doctor(&environment);
+    if json {
+        println!("{}", render_json(&report)?);
+    } else {
+        print!("{}", render_human(&report));
+    }
+    let _ = io::stdout().flush();
+    Ok(report.exit_code())
 }
 
 fn run_watch_command(
