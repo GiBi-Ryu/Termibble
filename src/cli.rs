@@ -129,6 +129,27 @@ pub enum Command {
         #[arg(long = "stdout", value_enum)]
         stdout: Option<StdoutMode>,
     },
+    /// Install Termibble into a user-local directory and register it on PATH.
+    Install {
+        /// Override the user-local install directory.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Copy the binary without modifying the user PATH.
+        #[arg(long = "no-path")]
+        no_path: bool,
+        /// Replace an existing installation even if it is read-only.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the global Termibble binary and its managed PATH entry.
+    Uninstall {
+        /// Override the user-local install directory.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Remove the binary but leave the user PATH untouched.
+        #[arg(long = "keep-path")]
+        keep_path: bool,
+    },
     /// Report terminal, agent, and IPC diagnostics.
     Doctor {
         /// Override the sessions root directory used for diagnostics.
@@ -694,6 +715,44 @@ mod tests {
                 ..
             }
         ));
+
+        let install = ParsedCli::try_parse_from([
+            "termibble",
+            "install",
+            "--dir",
+            "custom-bin",
+            "--no-path",
+            "--force",
+        ])
+        .expect("valid install");
+        match install.cli.command {
+            Command::Install {
+                dir,
+                no_path,
+                force,
+            } => {
+                assert_eq!(dir, Some(PathBuf::from("custom-bin")));
+                assert!(no_path);
+                assert!(force);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let uninstall = ParsedCli::try_parse_from([
+            "termibble",
+            "uninstall",
+            "--dir",
+            "custom-bin",
+            "--keep-path",
+        ])
+        .expect("valid uninstall");
+        match uninstall.cli.command {
+            Command::Uninstall { dir, keep_path } => {
+                assert_eq!(dir, Some(PathBuf::from("custom-bin")));
+                assert!(keep_path);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

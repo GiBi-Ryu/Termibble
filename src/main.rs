@@ -11,6 +11,7 @@ use termibble::cli::{
 };
 use termibble::core_state::{AgentSource, AlertKind, EventKind};
 use termibble::doctor::{DoctorEnvironment, render_human, render_json, run_doctor};
+use termibble::install::{self, InstallOptions, UninstallOptions};
 use termibble::ipc_bus::TransportMode;
 use termibble::ipc_bus::emit::{
     EmitOptions, MAX_HOOK_STDIN_BYTES, build_direct_event, debug_enabled_from_env, emit_event,
@@ -127,8 +128,36 @@ fn run() -> Result<i32, Box<dyn Error>> {
             runtime_dir,
             args,
         } => run_codex_command(agent, dock, session, runtime_dir, args, &resolved),
+        Command::Install {
+            dir,
+            no_path,
+            force,
+        } => run_install_command(dir, no_path, force),
+        Command::Uninstall { dir, keep_path } => run_uninstall_command(dir, keep_path),
         Command::Doctor { runtime_dir, json } => run_doctor_command(runtime_dir, json, &resolved),
     }
+}
+
+fn run_install_command(
+    dir: Option<PathBuf>,
+    no_path: bool,
+    force: bool,
+) -> Result<i32, Box<dyn Error>> {
+    let report = install::install(&InstallOptions {
+        dir,
+        no_path,
+        force,
+    })?;
+    print!("{}", report.render());
+    let _ = io::stdout().flush();
+    Ok(0)
+}
+
+fn run_uninstall_command(dir: Option<PathBuf>, keep_path: bool) -> Result<i32, Box<dyn Error>> {
+    let report = install::uninstall(&UninstallOptions { dir, keep_path })?;
+    print!("{}", report.render());
+    let _ = io::stdout().flush();
+    Ok(0)
 }
 
 fn run_doctor_command(

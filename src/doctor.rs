@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::net::TcpListener;
@@ -10,6 +11,7 @@ use serde::Serialize;
 
 use crate::cli::{ColorMode, RendererMode};
 use crate::core_state::{AgentSource, EventKind, NormalizedEvent, PetState};
+use crate::install;
 use crate::ipc_bus::protocol::validate_session_id;
 use crate::ipc_bus::session::{
     SessionDescriptor, default_sessions_root, is_process_alive, load_descriptor_from_dir,
@@ -85,6 +87,7 @@ pub struct DoctorEnvironment {
     pub home_dir: Option<PathBuf>,
     pub project_dir: Option<PathBuf>,
     pub current_exe: Option<PathBuf>,
+    pub install_dir: Option<PathBuf>,
     pub path_env: Option<String>,
     pub pathext: Option<String>,
     pub selftest_temp_root: Option<PathBuf>,
@@ -115,6 +118,7 @@ impl DoctorEnvironment {
             home_dir: process_home_dir(),
             project_dir: env::current_dir().ok(),
             current_exe: env::current_exe().ok(),
+            install_dir: install::default_install_dir().ok(),
             path_env: env_case_insensitive("PATH"),
             pathext: env_case_insensitive("PATHEXT"),
             selftest_temp_root: Some(env::temp_dir()),
@@ -948,6 +952,7 @@ pub fn find_executable_path(
 }
 
 fn check_termibble_path(environment: &DoctorEnvironment) -> DoctorCheck {
+    let windows = environment.terminal_env.platform == HostPlatform::Windows;
     let found = find_executable_path(
         "termibble",
         environment.path_env.as_deref(),
@@ -955,39 +960,100 @@ fn check_termibble_path(environment: &DoctorEnvironment) -> DoctorCheck {
         environment.terminal_env.platform,
     );
     let current = environment.current_exe.as_deref();
+    let path_env = environment.path_env.as_deref().map(OsStr::new);
+    let path_copies =
+        install::find_termibble_on_path(path_env, environment.pathext.as_deref(), windows);
+    let shadowing = environment
+        .install_dir
+        .as_deref()
+        .map(|dir| {
+            install::find_shadowing_binaries(dir, path_env, environment.pathext.as_deref(), windows)
+        })
+        .unwrap_or_default();
+    let global_path = environment
+        .install_dir
+        .as_deref()
+        .map(|dir| dir.join(install::binary_name()));
+    let install_recommendation = if windows {
+        "`termibble install` (or `.\\scripts\\install.ps1` from the repo)"
+    } else {
+        "`termibble install` (or `./scripts/install.sh` from the repo)"
+    };
     match (found, current) {
-        (Some(found), Some(current)) if same_file_path(&found, current) => pass(
-            "binary.path",
-            format!(
-                "termibble on PATH matches running binary ({})",
-                found.display()
-            ),
-        ),
-        (Some(found), Some(current)) => warn(
-            "binary.path",
-            format!(
-                "termibble on PATH ({}) differs from running binary ({})",
-                found.display(),
-                current.display()
-            ),
-            format!(
-                "Update the PATH copy so hooks invoke this build: `cargo install --path . --force` or copy `{}` to `{}`.",
-                current.display(),
-                found.display()
-            ),
-        ),
+        (Some(found), Some(current)) if same_file_path(&found, current) => {
+            if global_path
+                .as_deref()
+                .is_some_and(|global| same_file_path(&found, global))
+            {
+                pass(
+                    "binary.path",
+                    format!(
+                        "termibble is installed globally at {} and matches running binary",
+                        found.display()
+                    ),
+                )
+            } else {
+                pass(
+                    "binary.path",
+                    format!(
+                        "termibble on PATH matches running binary ({})",
+                        found.display()
+                    ),
+                )
+            }
+        }
+        (Some(found), Some(current)) => {
+            let current_on_path = path_copies
+                .iter()
+                .any(|candidate| same_file_path(candidate, current));
+            let message = if current_on_path {
+                format!(
+                    "termibble on PATH is shadowed by {}; running binary is {}",
+                    found.display(),
+                    current.display()
+                )
+            } else {
+                format!(
+                    "termibble on PATH ({}) differs from running binary ({})",
+                    found.display(),
+                    current.display()
+                )
+            };
+            let mut hint = format!(
+                "Run {install_recommendation} to update the global binary so hooks invoke this build."
+            );
+            let mut listed = Vec::new();
+            for candidate in shadowing.iter().chain(std::iter::once(&found)) {
+                if listed
+                    .iter()
+                    .any(|existing: &PathBuf| same_file_path(existing, candidate))
+                {
+                    continue;
+                }
+                listed.push(candidate.clone());
+                hint.push_str(&format!(
+                    " Remove shadowing copy `{}`: {}.",
+                    candidate.display(),
+                    install::removal_command(candidate, windows)
+                ));
+            }
+            hint.push_str(" Fallback: `cargo install --path . --force`.");
+            warn("binary.path", message, hint)
+        }
         (None, Some(current)) => warn(
             "binary.path",
             "termibble was not found on PATH; Codex hooks cannot invoke `termibble emit`",
             format!(
-                "Copy `{}` into a PATH directory or run `cargo install --path . --force`.",
+                "Run {install_recommendation} to install globally, or copy `{}` into a PATH directory / run `cargo install --path . --force`.",
                 current.display()
             ),
         ),
         (_, None) => warn(
             "binary.path",
             "could not determine the running Termibble executable path",
-            "Run `termibble doctor` from the installed binary or ensure `termibble` is on PATH.",
+            format!(
+                "Run {install_recommendation}, then run `termibble doctor` from the installed binary."
+            ),
         ),
     }
 }

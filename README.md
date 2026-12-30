@@ -16,6 +16,40 @@ Everything is local: no telemetry, no cloud sync, no external network calls, and
 - For `termibble run codex`: OpenAI Codex CLI (`codex` executable on `PATH`; Windows `PATHEXT`/`.exe`/`.cmd` shims are resolved automatically)
 - For Gemini CLI integration: Gemini CLI with synchronous hooks
 
+## Global Installation
+
+Install Termibble into a user-local directory and register it on your user `PATH` (no admin/UAC required):
+
+Windows (from a source checkout):
+
+```powershell
+.\scripts\install.ps1
+```
+
+macOS / Linux (from a source checkout):
+
+```bash
+./scripts/install.sh
+```
+
+Standalone prebuilt binary:
+
+```powershell
+.\termibble.exe install
+```
+
+```bash
+./termibble install
+```
+
+Uninstall:
+
+```powershell
+termibble uninstall
+```
+
+Defaults are `%LOCALAPPDATA%\termibble\bin` on Windows and `~/.local/bin` on macOS/Linux. `termibble install` supports `--dir <PATH>`, `--no-path`, and `--force`; `termibble uninstall` supports `--dir <PATH>` and `--keep-path`. Open a new terminal tab after PATH changes, or dot-source `. .\scripts\install.ps1` in PowerShell to refresh the current session immediately. If an older `termibble` copy appears earlier on `PATH`, install prints a `[WARN]` with its exact path and removal command.
+
 ## Build
 
 ```powershell
@@ -28,7 +62,7 @@ cargo build --release
 ./target/release/termibble --help
 ```
 
-Optionally install locally with `cargo install --path .` or copy the single release binary (`termibble.exe` on Windows) into a directory on your `PATH`.
+For a global install, use `.\scripts\install.ps1` (Windows) or `./scripts/install.sh` (macOS/Linux), or run the built binary's `install` subcommand directly.
 
 ## Quickstart
 

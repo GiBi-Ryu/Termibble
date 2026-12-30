@@ -177,6 +177,7 @@ fn healthy_fixture(label: &str) -> Fixture {
         home_dir: Some(home_dir.clone()),
         project_dir: Some(project_dir.clone()),
         current_exe: Some(termibble_exe),
+        install_dir: Some(agents_dir.clone()),
         path_env: Some(agents_dir.to_string_lossy().into_owned()),
         pathext,
         selftest_temp_root: Some(selftest_temp.clone()),
@@ -507,6 +508,12 @@ fn doctor_flags_incomplete_codex_hooks_and_stale_path_binary_with_exact_hints() 
             .as_deref()
             .is_some_and(|hint| hint.contains("cargo install --path . --force"))
     );
+    assert!(
+        binary
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("termibble install"))
+    );
 
     let mut missing_path_env = fixture.env.clone();
     missing_path_env.path_env = Some(fixture.project_dir.to_string_lossy().into_owned());
@@ -515,6 +522,59 @@ fn doctor_flags_incomplete_codex_hooks_and_stale_path_binary_with_exact_hints() 
     assert_eq!(binary.status, CheckStatus::Warn);
     assert!(binary.message.contains("not found on PATH"));
     assert_eq!(report.exit_code(), 0, "missing PATH binary is a warning");
+}
+
+#[test]
+fn doctor_reports_global_install_and_shadowed_path_copy() {
+    let fixture = healthy_fixture("path-shadow");
+    let shadow_dir = fixture._root.path().join("shadow-bin");
+    fs::create_dir_all(&shadow_dir).expect("shadow dir");
+    create_dummy_executable(&shadow_dir, "termibble");
+    let shadow_binary = if host_platform() == HostPlatform::Windows {
+        shadow_dir.join("termibble.exe")
+    } else {
+        shadow_dir.join("termibble")
+    };
+    let separator = if host_platform() == HostPlatform::Windows {
+        ";"
+    } else {
+        ":"
+    };
+
+    let mut shadowed = fixture.env.clone();
+    shadowed.path_env = Some(format!(
+        "{}{separator}{}",
+        shadow_dir.display(),
+        fixture.agents_dir.display()
+    ));
+    let report = run_doctor(&shadowed);
+    let binary = report.check("binary.path").expect("binary check");
+    assert_eq!(binary.status, CheckStatus::Warn);
+    assert!(
+        binary.message.contains("shadowed") || binary.message.contains("differs"),
+        "unexpected message: {}",
+        binary.message
+    );
+    let hint = binary.hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("termibble install"));
+    let expected_script = if host_platform() == HostPlatform::Windows {
+        "scripts\\install.ps1"
+    } else {
+        "scripts/install.sh"
+    };
+    assert!(hint.contains(expected_script));
+    assert!(hint.contains(&shadow_binary.to_string_lossy().to_string()));
+
+    let mut global_first = fixture.env.clone();
+    global_first.path_env = Some(format!(
+        "{}{separator}{}",
+        fixture.agents_dir.display(),
+        shadow_dir.display()
+    ));
+    let report = run_doctor(&global_first);
+    let binary = report.check("binary.path").expect("binary check");
+    assert_eq!(binary.status, CheckStatus::Pass);
+    assert!(binary.message.contains("installed globally"));
 }
 
 #[cfg(unix)]
