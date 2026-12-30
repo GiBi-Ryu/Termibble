@@ -1,0 +1,15 @@
+{"hook_event_name":"SessionStart","session_id":"gem-sess-1","source":"startup","timestamp":"2026-12-29T13:22:00.000Z","prompt":"SECRET_PROMPT_DO_NOT_LEAK","api_key":"sk-FAKE-SECRET-123"}
+{"hook_event_name":"BeforeAgent","session_id":"gem-sess-1","prompt":"SECRET_PROMPT_DO_NOT_LEAK","timestamp":"2026-12-29T13:22:01.000Z"}
+{"hook_event_name":"BeforeModel","session_id":"gem-sess-1","llm_request":{"contents":[{"text":"SECRET_PROMPT_DO_NOT_LEAK"}]},"timestamp":"2026-12-29T13:22:02.000Z"}
+{"hook_event_name":"BeforeTool","session_id":"gem-sess-1","tool_name":"run_shell_command","tool_input":{"command":"curl -H 'Authorization: Bearer sk-FAKE-SECRET-123' https://example.invalid"},"timestamp":"2026-12-29T13:22:03.000Z"}
+{"hook_event_name":"AfterTool","session_id":"gem-sess-1","tool_name":"run_shell_command","tool_response":{"output":"SECRET_TOOL_OUTPUT_DO_NOT_LEAK","error":"transient non-fatal tool retry"},"timestamp":"2026-12-29T13:22:04.000Z"}
+{"hook_event_name":"AfterModel","session_id":"gem-sess-1","llm_response":{"text":"SECRET_ASSISTANT_RESPONSE_DO_NOT_LEAK"},"timestamp":"2026-12-29T13:22:05.000Z"}
+{"hook_event_name":"Notification","session_id":"gem-sess-1","notification_type":"ToolPermission","message":"Permission required to run shell command","timestamp":"2026-12-29T13:22:06.000Z"}
+{"hook_event_name":"Notification","session_id":"gem-sess-1","notification_type":"SystemError","level":"error","message":"API failure","timestamp":"2026-12-29T13:22:07.000Z"}
+{"hook_event_name":"AfterAgent","session_id":"gem-sess-1","prompt_response":"SECRET_ASSISTANT_RESPONSE_DO_NOT_LEAK","stop_hook_active":false,"timestamp":"2026-12-29T13:22:08.000Z"}
+{"hook_event_name":"AfterAgent","session_id":"gem-sess-1","prompt_response":"partial response","stop_hook_active":true,"error":"API failure sk-FAKE-SECRET-123","timestamp":"2026-12-29T13:22:09.000Z"}
+{"hook_event_name":"AfterAgent","session_id":"gem-sess-1","prompt_response":"ok","stop_hook_active":true,"timestamp":"2026-12-29T13:22:10.000Z"}
+{"hook_event_name":"StopFailure","session_id":"gem-sess-1","error":"fatal API error sk-FAKE-SECRET-123","timestamp":"2026-12-29T13:22:11.000Z"}
+{"hook_event_name":"SessionEnd","session_id":"gem-sess-1","reason":"exit","timestamp":"2026-12-29T13:22:12.000Z"}
+{"hook_event_name":"BeforeToolSelection","session_id":"gem-sess-1"}
+{"hook_event_name":"SomeFutureNoiseEvent","session_id":"gem-sess-1"}

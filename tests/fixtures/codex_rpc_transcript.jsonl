@@ -1,0 +1,24 @@
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"termibble","version":"0.1.0"},"capabilities":{}}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-cli/0.1","protocolVersion":"1"}}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","method":"initialized"}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":"C:\\fake\\project"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thread-abc","createdAt":1798550520000}}}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{"threadId":"thread-abc","input":[{"type":"text","text":"SECRET_PROMPT_DO_NOT_LEAK sk-FAKE-SECRET-123"}]}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-abc","turnId":"turn-1","delta":"SECRET_ASSISTANT_RESPONSE_DO_NOT_LEAK"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{"threadId":"thread-abc","turnId":"turn-1","delta":"SECRET_TOOL_OUTPUT_DO_NOT_LEAK"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","id":99,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-abc","turnId":"turn-1","command":"curl sk-FAKE-SECRET-123","reason":"approval required"}}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":99,"result":{"decision":"approved"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"subagent/started","params":{"threadId":"thread-abc","subagentId":"sub-1"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"item/toolCall/delta","params":{"threadId":"thread-abc","delta":"SECRET_TOOL_OUTPUT_DO_NOT_LEAK"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"subagent/stopped","params":{"threadId":"thread-abc","subagentId":"sub-1"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-abc","turn":{"id":"turn-1","status":"completed"}}}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":4,"method":"turn/start","params":{"threadId":"thread-abc","input":[{"type":"text","text":"SECRET_PROMPT_2"}]}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"turn/failed","params":{"threadId":"thread-abc","error":{"code":-32000,"message":"SECRET_ERROR_MESSAGE sk-FAKE-SECRET-123"}}}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":5,"method":"turn/start","params":{"threadId":"thread-abc","input":[{"type":"text","text":"SECRET_PROMPT_3"}]}}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":6,"method":"turn/cancel","params":{"threadId":"thread-abc"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"turn/cancelled","params":{"threadId":"thread-abc"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-abc","delta":"SECRET_ASSISTANT_RESPONSE_DO_NOT_LEAK"}}}
+{"direction":"outbound","message":{"jsonrpc":"2.0","id":7,"method":"turn/start","params":{"threadId":"thread-abc","input":[{"type":"text","text":"SECRET_PROMPT_4"}]}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"SECRET_RPC_ERROR sk-FAKE-SECRET-123"}}}
+{"direction":"inbound","message":{"jsonrpc":"2.0","method":"session/ended","params":{"threadId":"thread-abc"}}}

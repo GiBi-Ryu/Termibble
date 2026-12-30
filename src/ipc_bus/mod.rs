@@ -12,7 +12,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::time::Duration;
 
 use crate::cli::IpcMode;
-use crate::core_state::{ApplyOutcome, Clock, NormalizedEvent, PetState, StateMachine};
+use crate::core_state::{
+    AgentSource, ApplyOutcome, Clock, EventKind, NormalizedEvent, PetState, StateMachine,
+};
 use jsonl::JsonlWatcherHandle;
 
 pub use jsonl::{JsonlTailer, append_encoded_line, append_event_line};
@@ -411,6 +413,7 @@ pub enum EmitOutcome {
     SentTcp,
     SentJsonl,
     NoActiveSession,
+    Ignored,
 }
 
 impl EmitOutcome {
@@ -581,7 +584,8 @@ impl IpcStateBridge {
     }
 
     pub fn apply_event(&mut self, event: &NormalizedEvent, clock: &dyn Clock) -> ApplyOutcome {
-        let outcome = self.machine.apply(event, clock);
+        let resolved = resolve_bridge_event(event, self.machine.state());
+        let outcome = self.machine.apply(&resolved, clock);
         match outcome {
             ApplyOutcome::Applied => {
                 self.applied = self.applied.saturating_add(1);
@@ -608,4 +612,27 @@ impl IpcStateBridge {
         let _ = self.machine.tick(clock);
         self.machine.state()
     }
+}
+
+/// Gemini model/tool lifecycle hooks are heartbeats, with PRD-required
+/// state-aware behavior: enter WORKING when idle and resolve a pending
+/// WAITING_INPUT prompt when tool/model execution resumes. Other agents keep
+/// the pure no-op heartbeat semantics enforced by `core_state`.
+fn resolve_bridge_event(event: &NormalizedEvent, state: PetState) -> NormalizedEvent {
+    if event.agent == AgentSource::Gemini && event.event == EventKind::ActivityHeartbeat {
+        match state {
+            PetState::Idle => {
+                let mut resolved = event.clone();
+                resolved.event = EventKind::TaskStarted;
+                return resolved;
+            }
+            PetState::WaitingInput { .. } => {
+                let mut resolved = event.clone();
+                resolved.event = EventKind::AttentionResolved;
+                return resolved;
+            }
+            PetState::Working | PetState::Completed => {}
+        }
+    }
+    event.clone()
 }

@@ -2,12 +2,13 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Map, Value};
-
+use crate::agent_adapters::{
+    AgentSelection, EmitTranslation, HookEnv, HookTranslation, translate_emit_payload,
+    translate_hook_payload,
+};
 use crate::core_state::{AgentSource, AlertKind, EventKind, NormalizedEvent};
 use crate::ipc_bus::protocol::{
-    CURRENT_WIRE_VERSION, IpcError, decode_event_line, encode_event_line, validate_event,
-    validate_session_id,
+    CURRENT_WIRE_VERSION, IpcError, encode_event_line, validate_event, validate_session_id,
 };
 use crate::ipc_bus::{DEFAULT_CLIENT_TIMEOUT, EmitOutcome, IpcClient, TransportMode};
 
@@ -17,6 +18,7 @@ pub const DEBUG_ENV: &str = "TERMIBBLE_DEBUG";
 #[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub agent: AgentSource,
+    pub auto_detect_agent: bool,
     pub transport: TransportMode,
     pub session_override: Option<String>,
     pub sessions_root: Option<PathBuf>,
@@ -27,11 +29,28 @@ impl EmitOptions {
     pub fn new(agent: AgentSource, transport: TransportMode) -> Self {
         Self {
             agent,
+            auto_detect_agent: false,
             transport,
             session_override: None,
             sessions_root: None,
             tcp_timeout: DEFAULT_CLIENT_TIMEOUT,
         }
+    }
+
+    pub fn auto(transport: TransportMode) -> Self {
+        Self {
+            agent: AgentSource::Codex,
+            auto_detect_agent: true,
+            transport,
+            session_override: None,
+            sessions_root: None,
+            tcp_timeout: DEFAULT_CLIENT_TIMEOUT,
+        }
+    }
+
+    pub fn with_auto_detection(mut self, auto_detect_agent: bool) -> Self {
+        self.auto_detect_agent = auto_detect_agent;
+        self
     }
 
     pub fn with_session_override(mut self, session_override: Option<String>) -> Self {
@@ -88,29 +107,14 @@ pub fn prepare_event_from_payload(
     now_ms: u64,
     env_session_id: Option<&str>,
 ) -> Result<NormalizedEvent, IpcError> {
-    if bytes.is_empty() {
-        return Err(IpcError::EmptyMessage);
+    let env = HookEnv::with_agent_session(agent, env_session_id.map(str::to_owned));
+    match translate_emit_payload(bytes, AgentSelection::Fixed(agent), now_ms, &env)? {
+        EmitTranslation::Event(event) => Ok(event),
+        EmitTranslation::Ignored { reason, .. } => Err(IpcError::invalid_field(
+            "hook_event_name",
+            reason.to_string(),
+        )),
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| IpcError::InvalidUtf8)?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(IpcError::EmptyMessage);
-    }
-
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-        && (map.contains_key("hook_event_name") || !map.contains_key("v"))
-    {
-        return normalize_hook_object(agent, &map, now_ms, env_session_id);
-    }
-
-    let event = decode_event_line(bytes)?;
-    if event.agent != agent {
-        return Err(IpcError::invalid_field(
-            "agent",
-            "normalized payload agent does not match --agent",
-        ));
-    }
-    Ok(event)
 }
 
 pub fn normalize_hook_payload(
@@ -119,183 +123,14 @@ pub fn normalize_hook_payload(
     now_ms: u64,
     env_session_id: Option<&str>,
 ) -> Result<NormalizedEvent, IpcError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| IpcError::InvalidUtf8)?;
-    let value: Value = serde_json::from_str(text.trim())?;
-    let Value::Object(map) = value else {
-        return Err(IpcError::invalid_field(
+    let env = HookEnv::with_agent_session(agent, env_session_id.map(str::to_owned));
+    match translate_hook_payload(agent, bytes, now_ms, &env)? {
+        HookTranslation::Event(event) => Ok(event),
+        HookTranslation::Ignored(reason) => Err(IpcError::invalid_field(
             "hook_event_name",
-            "hook payload must be a JSON object",
-        ));
-    };
-    normalize_hook_object(agent, &map, now_ms, env_session_id)
-}
-
-fn normalize_hook_object(
-    agent: AgentSource,
-    map: &Map<String, Value>,
-    now_ms: u64,
-    env_session_id: Option<&str>,
-) -> Result<NormalizedEvent, IpcError> {
-    let raw_name = map
-        .get("hook_event_name")
-        .and_then(Value::as_str)
-        .or_else(|| map.get("event_name").and_then(Value::as_str))
-        .or_else(|| map.get("event").and_then(Value::as_str))
-        .or_else(|| map.get("type").and_then(Value::as_str))
-        .ok_or_else(|| IpcError::invalid_field("hook_event_name", "missing hook event name"))?;
-    let canonical = canonical_event_name(raw_name);
-    let error_indicated = has_error_indicator(map);
-    let event = match canonical.as_str() {
-        "sessionstart" | "sessionstarted" => EventKind::SessionStarted,
-        "beforeagent" | "userpromptsubmit" | "promptsubmit" | "taskstarted" => {
-            EventKind::TaskStarted
-        }
-        "beforemodel" | "beforetool" | "aftertool" | "aftermodel" | "pretooluse"
-        | "posttooluse" | "activityheartbeat" | "heartbeat" => EventKind::ActivityHeartbeat,
-        "subagentstart" | "subagentstarted" => EventKind::SubagentStarted,
-        "subagentstop" | "subagentstopped" => EventKind::SubagentStopped,
-        "notification" | "permissionrequest" | "elicitation" | "attentionneeded" => {
-            EventKind::AttentionNeeded
-        }
-        "attentionresolved" => EventKind::AttentionResolved,
-        "afteragent" | "stop" | "taskcompleted" => {
-            if error_indicated {
-                EventKind::TaskFailed
-            } else {
-                EventKind::TaskCompleted
-            }
-        }
-        "agenterror" | "error" | "stopfailure" | "taskfailed" => EventKind::TaskFailed,
-        "cancel" | "taskcanceled" | "taskcancelled" => EventKind::TaskCancelled,
-        "sessionend" | "sessionended" => EventKind::SessionEnded,
-        _ => {
-            let mut preview = raw_name.chars().take(48).collect::<String>();
-            if raw_name.chars().count() > 48 {
-                preview.push_str("...");
-            }
-            return Err(IpcError::invalid_field(
-                "hook_event_name",
-                format!("unrecognized event '{preview}'"),
-            ));
-        }
-    };
-
-    let session_id = map
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .or(env_session_id.filter(|value| !value.is_empty()))
-        .unwrap_or(match agent {
-            AgentSource::Codex => "codex-session",
-            AgentSource::Gemini => "gemini-session",
-        })
-        .to_owned();
-    validate_session_id(&session_id)?;
-
-    let seq = map
-        .get("seq")
-        .and_then(Value::as_u64)
-        .or_else(|| map.get("timestamp_ms").and_then(Value::as_u64))
-        .unwrap_or(now_ms);
-
-    let alert_kind = match event {
-        EventKind::AttentionNeeded => {
-            let explicit = map
-                .get("alert_kind")
-                .and_then(Value::as_str)
-                .map(|value| value.eq_ignore_ascii_case("error"))
-                .map(|is_error| {
-                    if is_error {
-                        AlertKind::Error
-                    } else {
-                        AlertKind::Input
-                    }
-                });
-            Some(explicit.unwrap_or_else(|| {
-                if notification_indicates_error(map) {
-                    AlertKind::Error
-                } else {
-                    AlertKind::Input
-                }
-            }))
-        }
-        EventKind::TaskFailed => Some(AlertKind::Error),
-        _ => None,
-    };
-    let subagent = map.get("subagent").and_then(Value::as_bool);
-
-    let normalized = NormalizedEvent {
-        v: CURRENT_WIRE_VERSION,
-        session_id,
-        seq,
-        agent,
-        event,
-        alert_kind,
-        subagent,
-    };
-    validate_event(&normalized)?;
-    Ok(normalized)
-}
-
-fn canonical_event_name(raw: &str) -> String {
-    raw.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
-}
-
-fn has_error_indicator(map: &Map<String, Value>) -> bool {
-    if map.get("is_error").and_then(Value::as_bool) == Some(true) {
-        return true;
+            reason.to_string(),
+        )),
     }
-    if let Some(error) = map.get("error") {
-        match error {
-            Value::Null | Value::Bool(false) => {}
-            Value::Bool(true) | Value::Number(_) => return true,
-            Value::String(text) => {
-                if !text.is_empty() {
-                    return true;
-                }
-            }
-            Value::Array(items) => {
-                if !items.is_empty() {
-                    return true;
-                }
-            }
-            Value::Object(fields) => {
-                if !fields.is_empty() {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(status) = map.get("status").and_then(Value::as_str) {
-        let lower = status.to_ascii_lowercase();
-        if lower.contains("error") || lower.contains("fail") {
-            return true;
-        }
-    }
-    false
-}
-
-fn notification_indicates_error(map: &Map<String, Value>) -> bool {
-    const KEYS: [&str; 6] = [
-        "notification_type",
-        "type",
-        "level",
-        "severity",
-        "message",
-        "reason",
-    ];
-    for key in KEYS {
-        if let Some(text) = map.get(key).and_then(Value::as_str) {
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("error") || lower.contains("fail") || lower.contains("crash") {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 pub fn emit_event(options: &EmitOptions, event: &NormalizedEvent) -> Result<EmitOutcome, IpcError> {
@@ -317,8 +152,29 @@ pub fn emit_stdin_payload<R: Read>(
     env_session_id: Option<&str>,
 ) -> Result<EmitOutcome, IpcError> {
     let bytes = read_stdin_bounded(reader, MAX_HOOK_STDIN_BYTES)?;
-    let event = prepare_event_from_payload(options.agent, &bytes, now_ms, env_session_id)?;
-    emit_event(options, &event)
+    let selection = if options.auto_detect_agent {
+        AgentSelection::Auto
+    } else {
+        AgentSelection::Fixed(options.agent)
+    };
+    let env = if options.auto_detect_agent {
+        let mut env = HookEnv::from_process();
+        if let Some(session_id) = env_session_id {
+            if env.gemini_session_id.is_none() {
+                env.gemini_session_id = Some(session_id.to_owned());
+            }
+            if env.codex_session_id.is_none() {
+                env.codex_session_id = Some(session_id.to_owned());
+            }
+        }
+        env
+    } else {
+        HookEnv::with_agent_session(options.agent, env_session_id.map(str::to_owned))
+    };
+    match translate_emit_payload(&bytes, selection, now_ms, &env)? {
+        EmitTranslation::Event(event) => emit_event(options, &event),
+        EmitTranslation::Ignored { .. } => Ok(EmitOutcome::Ignored),
+    }
 }
 
 /// Kept for compatibility with callers that want an encoded wire line.

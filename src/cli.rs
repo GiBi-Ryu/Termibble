@@ -73,7 +73,7 @@ pub enum Command {
     },
     /// Normalize a hook payload from stdin and forward it over IPC.
     Emit {
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, default_value_t = AgentArg::Auto)]
         agent: AgentArg,
         /// Target a specific Termibble runtime session instead of latest.json.
         #[arg(long, value_name = "SESSION_ID")]
@@ -96,6 +96,9 @@ pub enum Command {
         /// Sequence number for deduplication (defaults to current epoch milliseconds).
         #[arg(long)]
         seq: Option<u64>,
+        /// Stdout payload for Gemini hook invocations: empty (default) or exact "{}".
+        #[arg(long = "stdout", value_enum)]
+        stdout: Option<StdoutMode>,
     },
     /// Report terminal, agent, and IPC diagnostics.
     Doctor,
@@ -113,17 +116,50 @@ pub enum WatchAgent {
     Gemini,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum AgentArg {
+    #[default]
+    Auto,
     Codex,
     Gemini,
+}
+
+impl AgentArg {
+    pub const fn explicit(self) -> Option<AgentSource> {
+        match self {
+            Self::Auto => None,
+            Self::Codex => Some(AgentSource::Codex),
+            Self::Gemini => Some(AgentSource::Gemini),
+        }
+    }
 }
 
 impl From<AgentArg> for AgentSource {
     fn from(value: AgentArg) -> Self {
         match value {
+            AgentArg::Auto => Self::Codex,
             AgentArg::Codex => Self::Codex,
             AgentArg::Gemini => Self::Gemini,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum StdoutMode {
+    #[default]
+    Empty,
+    Json,
+}
+
+impl StdoutMode {
+    pub const ENV_VAR: &'static str = "TERMIBBLE_EMIT_STDOUT";
+
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var(Self::ENV_VAR).ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "json" | "object" | "{}" => Some(Self::Json),
+            "empty" | "none" => Some(Self::Empty),
+            _ => None,
         }
     }
 }
@@ -475,6 +511,7 @@ mod tests {
                 alert_kind,
                 agent_session,
                 seq,
+                stdout,
             } => {
                 assert_eq!(agent, AgentArg::Codex);
                 assert_eq!(session.as_deref(), Some("termibble-1"));
@@ -484,10 +521,29 @@ mod tests {
                 assert_eq!(alert_kind, Some(AlertArg::Error));
                 assert_eq!(agent_session.as_deref(), Some("coder-1"));
                 assert_eq!(seq, Some(77));
+                assert_eq!(stdout, None);
             }
             other => panic!("unexpected command: {other:?}"),
         }
         assert_eq!(parsed.cli.ipc, IpcMode::Jsonl);
+
+        let auto = ParsedCli::try_parse_from([
+            "termibble",
+            "emit",
+            "--stdout",
+            "json",
+            "--event",
+            "task_started",
+        ])
+        .expect("omitted agent defaults to auto");
+        assert!(matches!(
+            auto.cli.command,
+            Command::Emit {
+                agent: AgentArg::Auto,
+                stdout: Some(StdoutMode::Json),
+                ..
+            }
+        ));
 
         let snake = ParsedCli::try_parse_from([
             "termibble",

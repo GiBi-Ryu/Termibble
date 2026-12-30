@@ -921,7 +921,7 @@ fn cli_emit_invalid_arguments_use_clap_usage_error_without_stdout() {
     let root = TestRoot::new("cli-invalid");
 
     for args in [
-        vec!["emit"],
+        vec!["emit", "--unknown-flag"],
         vec!["emit", "--agent", "bogus"],
         vec!["emit", "--agent", "codex", "--event", "not_an_event"],
         vec![

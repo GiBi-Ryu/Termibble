@@ -1,19 +1,22 @@
 use std::error::Error;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
+use termibble::agent_adapters::{
+    AgentSelection, EmitTranslation, HookEnv, IgnoreReason, translate_emit_payload,
+};
 use termibble::cli::{
     AgentArg, AlertArg, Command, EventArg, IpcMode, ParsedCli, ResolvedConfig, StateArg,
-    load_config_file,
+    StdoutMode, load_config_file,
 };
 use termibble::core_state::{AgentSource, AlertKind};
 use termibble::ipc_bus::EmitOutcome;
 use termibble::ipc_bus::TransportMode;
 use termibble::ipc_bus::emit::{
     EmitOptions, MAX_HOOK_STDIN_BYTES, build_direct_event, debug_enabled_from_env, emit_event,
-    prepare_event_from_payload, read_stdin_bounded,
+    read_stdin_bounded,
 };
-use termibble::ipc_bus::protocol::{IpcError, validate_session_id};
+use termibble::ipc_bus::protocol::{IpcError, validate_event, validate_session_id};
 use termibble::ipc_bus::session::now_unix_ms;
 
 fn main() {
@@ -47,8 +50,10 @@ fn run() -> Result<i32, Box<dyn Error>> {
             alert_kind,
             agent_session,
             seq,
+            stdout,
         } => {
-            let result = emit_command(
+            let stdout_mode = stdout.or_else(StdoutMode::from_env).unwrap_or_default();
+            let report = emit_command(
                 agent,
                 session,
                 runtime_dir,
@@ -59,18 +64,40 @@ fn run() -> Result<i32, Box<dyn Error>> {
                 seq,
                 resolved.ipc,
             );
+
+            // Gemini hooks may request exact `{}` on stdout via --stdout json or
+            // TERMIBBLE_EMIT_STDOUT=json. Codex and direct manual emits stay silent.
+            if stdout_mode == StdoutMode::Json
+                && !report.direct
+                && report.resolved_agent != Some(AgentSource::Codex)
+            {
+                let mut output = io::stdout().lock();
+                let _ = output.write_all(b"{}");
+                let _ = output.flush();
+            }
+
             if debug_enabled_from_env() {
-                match &result {
+                match &report.result {
                     Ok(outcome) => eprintln!("termibble emit: {outcome:?}"),
                     Err(error) => eprintln!("termibble emit: {error}"),
                 }
+                if let Some(reason) = report.ignored_reason {
+                    eprintln!("termibble emit: {reason}");
+                }
             }
-            // Hook-safety contract: emit always exits 0 and writes nothing to stdout.
-            let _ = result;
+            // Hook-safety contract: emit always exits 0 after clap validation.
+            let _ = report.result;
             Ok(0)
         }
         _ => Ok(0),
     }
+}
+
+struct EmitReport {
+    result: Result<EmitOutcome, IpcError>,
+    resolved_agent: Option<AgentSource>,
+    ignored_reason: Option<IgnoreReason>,
+    direct: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,63 +111,121 @@ fn emit_command(
     agent_session: Option<String>,
     seq: Option<u64>,
     ipc: IpcMode,
-) -> Result<EmitOutcome, IpcError> {
-    let agent_source: AgentSource = agent.into();
+) -> EmitReport {
     let transport: TransportMode = ipc.into();
-    let options = EmitOptions::new(agent_source, transport)
-        .with_session_override(session)
-        .with_sessions_root(runtime_dir);
     let now_ms = now_unix_ms();
+    let env = HookEnv::from_process();
 
     if event_arg.is_some() || state_arg.is_some() {
-        let (event_kind, default_alert) = if let Some(event_arg) = event_arg {
-            (event_arg.into(), None)
-        } else {
-            state_arg
-                .map(StateArg::to_event_parts)
-                .unwrap_or((termibble::core_state::EventKind::TaskStarted, None))
+        let resolved_agent = agent
+            .explicit()
+            .unwrap_or_else(|| default_agent_from_env(&env));
+        let options = EmitOptions::new(resolved_agent, transport)
+            .with_session_override(session)
+            .with_sessions_root(runtime_dir);
+        let (event_kind, default_alert) = match (event_arg, state_arg) {
+            (Some(event_arg), _) => (event_arg.into(), None),
+            (None, Some(state_arg)) => state_arg.to_event_parts(),
+            (None, None) => (termibble::core_state::EventKind::TaskStarted, None),
         };
         let alert_kind = alert_arg.map(AlertKind::from).or(default_alert);
         let session_id = agent_session
-            .or_else(|| agent_env_session_id(agent_source))
-            .unwrap_or_else(|| default_agent_session_id(agent_source).to_owned());
-        let event = build_direct_event(
-            agent_source,
+            .or_else(|| env.session_id_for(resolved_agent).map(str::to_owned))
+            .unwrap_or_else(|| default_agent_session_id(resolved_agent).to_owned());
+        let result = build_direct_event(
+            resolved_agent,
             &session_id,
             seq.unwrap_or(now_ms),
             event_kind,
             alert_kind,
-        )?;
-        emit_event(&options, &event)
-    } else {
-        let mut reader = io::stdin().lock();
-        let bytes = read_stdin_bounded(&mut reader, MAX_HOOK_STDIN_BYTES)?;
-        let fallback = agent_session
-            .clone()
-            .or_else(|| agent_env_session_id(agent_source));
-        let mut event =
-            prepare_event_from_payload(agent_source, &bytes, now_ms, fallback.as_deref())?;
-        if let Some(override_session) = &agent_session {
-            validate_session_id(override_session)?;
-            event.session_id = override_session.clone();
+        )
+        .and_then(|event| emit_event(&options, &event));
+        return EmitReport {
+            result,
+            resolved_agent: Some(resolved_agent),
+            ignored_reason: None,
+            direct: true,
+        };
+    }
+
+    let options = EmitOptions::new(AgentSource::Codex, transport)
+        .with_session_override(session)
+        .with_sessions_root(runtime_dir);
+    let mut reader = io::stdin().lock();
+    let bytes = match read_stdin_bounded(&mut reader, MAX_HOOK_STDIN_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return EmitReport {
+                result: Err(error),
+                resolved_agent: fallback_resolved_agent(agent, &env),
+                ignored_reason: None,
+                direct: false,
+            };
         }
-        emit_event(&options, &event)
+    };
+
+    let selection = match agent.explicit() {
+        Some(agent_source) => AgentSelection::Fixed(agent_source),
+        None => AgentSelection::Auto,
+    };
+    match translate_emit_payload(&bytes, selection, now_ms, &env) {
+        Ok(EmitTranslation::Event(mut event)) => {
+            if let Some(override_session) = &agent_session {
+                if let Err(error) = validate_session_id(override_session) {
+                    return EmitReport {
+                        result: Err(error),
+                        resolved_agent: Some(event.agent),
+                        ignored_reason: None,
+                        direct: false,
+                    };
+                }
+                event.session_id = override_session.clone();
+            }
+            if let Some(override_seq) = seq {
+                event.seq = override_seq;
+            }
+            let resolved_agent = Some(event.agent);
+            let result = validate_event(&event).and_then(|()| emit_event(&options, &event));
+            EmitReport {
+                result,
+                resolved_agent,
+                ignored_reason: None,
+                direct: false,
+            }
+        }
+        Ok(EmitTranslation::Ignored { agent, reason }) => EmitReport {
+            result: Ok(EmitOutcome::Ignored),
+            resolved_agent: agent.or_else(|| fallback_resolved_agent(AgentArg::Auto, &env)),
+            ignored_reason: Some(reason),
+            direct: false,
+        },
+        Err(error) => EmitReport {
+            result: Err(error),
+            resolved_agent: fallback_resolved_agent(agent, &env),
+            ignored_reason: None,
+            direct: false,
+        },
     }
 }
 
-fn agent_env_session_id(agent: AgentSource) -> Option<String> {
-    let keys: &[&str] = match agent {
-        AgentSource::Codex => &["CODEX_SESSION_ID", "CODEX_THREAD_ID"],
-        AgentSource::Gemini => &["GEMINI_SESSION_ID"],
-    };
-    for key in keys {
-        if let Ok(value) = std::env::var(key)
-            && !value.is_empty()
-        {
-            return Some(value);
-        }
+fn default_agent_from_env(env: &HookEnv) -> AgentSource {
+    if env.gemini().is_some() && env.codex().is_none() {
+        AgentSource::Gemini
+    } else {
+        AgentSource::Codex
     }
-    None
+}
+
+fn fallback_resolved_agent(agent: AgentArg, env: &HookEnv) -> Option<AgentSource> {
+    agent.explicit().or_else(|| {
+        if env.gemini().is_some() && env.codex().is_none() {
+            Some(AgentSource::Gemini)
+        } else if env.codex().is_some() && env.gemini().is_none() {
+            Some(AgentSource::Codex)
+        } else {
+            None
+        }
+    })
 }
 
 fn default_agent_session_id(agent: AgentSource) -> &'static str {

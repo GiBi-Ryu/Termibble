@@ -74,7 +74,9 @@ impl fmt::Display for IpcError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { context, source } => write!(formatter, "{context}: {source}"),
-            Self::Json(error) => write!(formatter, "invalid IPC JSON: {error}"),
+            // Avoid echoing payload-derived serde diagnostics (which can include
+            // unknown enum variant text) into stderr debug logs.
+            Self::Json(_) => formatter.write_str("invalid IPC JSON"),
             Self::MessageTooLarge { len, max } => {
                 write!(
                     formatter,

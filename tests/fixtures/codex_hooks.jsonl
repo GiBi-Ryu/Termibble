@@ -1,0 +1,17 @@
+{"type":"session-start","thread-id":"codex-thread-1","seq":1,"prompt":"SECRET_PROMPT_DO_NOT_LEAK"}
+{"type":"user-prompt-submit","thread_id":"codex-thread-1","seq":2,"prompt":"SECRET_PROMPT_DO_NOT_LEAK"}
+{"type":"pre-tool-use","thread_id":"codex-thread-1","seq":3,"tool_name":"shell","tool_input":{"command":"echo sk-FAKE-SECRET-123"}}
+{"type":"post-tool-use","thread_id":"codex-thread-1","seq":4,"tool_response":"SECRET_TOOL_OUTPUT_DO_NOT_LEAK","error":"transient non-fatal tool retry"}
+{"type":"subagent-start","thread_id":"codex-thread-1","seq":5}
+{"type":"subagent-stop","thread_id":"codex-thread-1","seq":6}
+{"type":"exec-approval-requested","thread_id":"codex-thread-1","seq":7,"command":"rm -rf /tmp/fake","reason":"approval required"}
+{"type":"exec-approval-resolved","thread_id":"codex-thread-1","seq":8,"decision":"approved"}
+{"type":"agent-turn-complete","thread-id":"codex-thread-1","seq":9,"last-assistant-message":"SECRET_ASSISTANT_RESPONSE_DO_NOT_LEAK"}
+{"type":"agent-turn-complete","thread_id":"codex-thread-1","seq":10,"error":"rate limit","last-assistant-message":"partial"}
+{"type":"stop-failure","thread_id":"codex-thread-1","seq":11,"error":"sk-FAKE-SECRET-123"}
+{"type":"turn-cancelled","thread_id":"codex-thread-1","seq":12}
+{"type":"permission-denied","thread_id":"codex-thread-1","seq":13,"reason":"sk-FAKE-SECRET-123"}
+{"type":"pre-compact","thread_id":"codex-thread-1","seq":14}
+{"type":"future-noisy-event","thread_id":"codex-thread-1","seq":15,"payload":"SECRET_PROMPT_DO_NOT_LEAK"}
+{"hook_event_name":"UserPromptSubmit","thread_id":"codex-thread-1","seq":16,"prompt":"SECRET_PROMPT_DO_NOT_LEAK"}
+{"type":"session-end","thread_id":"codex-thread-1","seq":17}
