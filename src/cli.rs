@@ -7,7 +7,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::core_state::AgentSource;
+use crate::core_state::{AgentSource, AlertKind, EventKind};
 
 pub const DEFAULT_NAME: &str = "Ember";
 pub const DEFAULT_COMPLETION_DURATION_SECS: u64 = 150;
@@ -75,6 +75,27 @@ pub enum Command {
     Emit {
         #[arg(long, value_enum)]
         agent: AgentArg,
+        /// Target a specific Termibble runtime session instead of latest.json.
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Override the sessions root directory used for endpoint discovery.
+        #[arg(long = "runtime-dir", value_name = "DIR")]
+        runtime_dir: Option<PathBuf>,
+        /// Emit a specific normalized event directly instead of reading stdin.
+        #[arg(long, value_enum, conflicts_with = "state")]
+        event: Option<EventArg>,
+        /// Emit the canonical event for a mascot state instead of reading stdin.
+        #[arg(long, value_enum, conflicts_with = "event")]
+        state: Option<StateArg>,
+        /// Alert kind for attention-bearing events.
+        #[arg(long = "alert-kind", value_enum)]
+        alert_kind: Option<AlertArg>,
+        /// Agent session identifier included in the normalized event envelope.
+        #[arg(long = "agent-session", value_name = "SESSION_ID")]
+        agent_session: Option<String>,
+        /// Sequence number for deduplication (defaults to current epoch milliseconds).
+        #[arg(long)]
+        seq: Option<u64>,
     },
     /// Report terminal, agent, and IPC diagnostics.
     Doctor,
@@ -103,6 +124,87 @@ impl From<AgentArg> for AgentSource {
         match value {
             AgentArg::Codex => Self::Codex,
             AgentArg::Gemini => Self::Gemini,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EventArg {
+    #[value(name = "session_started", alias = "session-started")]
+    SessionStarted,
+    #[value(name = "task_started", alias = "task-started")]
+    TaskStarted,
+    #[value(name = "activity_heartbeat", alias = "activity-heartbeat")]
+    ActivityHeartbeat,
+    #[value(name = "subagent_started", alias = "subagent-started")]
+    SubagentStarted,
+    #[value(name = "subagent_stopped", alias = "subagent-stopped")]
+    SubagentStopped,
+    #[value(name = "attention_needed", alias = "attention-needed")]
+    AttentionNeeded,
+    #[value(name = "attention_resolved", alias = "attention-resolved")]
+    AttentionResolved,
+    #[value(name = "task_completed", alias = "task-completed")]
+    TaskCompleted,
+    #[value(name = "task_cancelled", alias = "task-cancelled")]
+    TaskCancelled,
+    #[value(name = "task_failed", alias = "task-failed")]
+    TaskFailed,
+    #[value(name = "session_ended", alias = "session-ended")]
+    SessionEnded,
+}
+
+impl From<EventArg> for EventKind {
+    fn from(value: EventArg) -> Self {
+        match value {
+            EventArg::SessionStarted => Self::SessionStarted,
+            EventArg::TaskStarted => Self::TaskStarted,
+            EventArg::ActivityHeartbeat => Self::ActivityHeartbeat,
+            EventArg::SubagentStarted => Self::SubagentStarted,
+            EventArg::SubagentStopped => Self::SubagentStopped,
+            EventArg::AttentionNeeded => Self::AttentionNeeded,
+            EventArg::AttentionResolved => Self::AttentionResolved,
+            EventArg::TaskCompleted => Self::TaskCompleted,
+            EventArg::TaskCancelled => Self::TaskCancelled,
+            EventArg::TaskFailed => Self::TaskFailed,
+            EventArg::SessionEnded => Self::SessionEnded,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StateArg {
+    Idle,
+    Working,
+    Completed,
+    #[value(name = "waiting_input", alias = "waiting-input")]
+    WaitingInput,
+    Error,
+}
+
+impl StateArg {
+    pub const fn to_event_parts(self) -> (EventKind, Option<AlertKind>) {
+        match self {
+            Self::Idle => (EventKind::TaskCancelled, None),
+            Self::Working => (EventKind::TaskStarted, None),
+            Self::Completed => (EventKind::TaskCompleted, None),
+            Self::WaitingInput => (EventKind::AttentionNeeded, Some(AlertKind::Input)),
+            Self::Error => (EventKind::TaskFailed, Some(AlertKind::Error)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AlertArg {
+    Input,
+    Error,
+}
+
+impl From<AlertArg> for AlertKind {
+    fn from(value: AlertArg) -> Self {
+        match value {
+            AlertArg::Input => Self::Input,
+            AlertArg::Error => Self::Error,
         }
     }
 }
@@ -334,9 +436,96 @@ mod tests {
         assert!(matches!(
             emit.cli.command,
             Command::Emit {
-                agent: AgentArg::Gemini
+                agent: AgentArg::Gemini,
+                ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_emit_sender_flags_and_value_aliases() {
+        let parsed = ParsedCli::try_parse_from([
+            "termibble",
+            "--ipc",
+            "jsonl",
+            "emit",
+            "--agent",
+            "codex",
+            "--session",
+            "termibble-1",
+            "--runtime-dir",
+            "C:\\tmp\\termibble",
+            "--state",
+            "waiting-input",
+            "--alert-kind",
+            "error",
+            "--agent-session",
+            "coder-1",
+            "--seq",
+            "77",
+        ])
+        .expect("valid emit");
+        match parsed.cli.command {
+            Command::Emit {
+                agent,
+                session,
+                runtime_dir,
+                event,
+                state,
+                alert_kind,
+                agent_session,
+                seq,
+            } => {
+                assert_eq!(agent, AgentArg::Codex);
+                assert_eq!(session.as_deref(), Some("termibble-1"));
+                assert_eq!(runtime_dir, Some(PathBuf::from("C:\\tmp\\termibble")));
+                assert_eq!(event, None);
+                assert_eq!(state, Some(StateArg::WaitingInput));
+                assert_eq!(alert_kind, Some(AlertArg::Error));
+                assert_eq!(agent_session.as_deref(), Some("coder-1"));
+                assert_eq!(seq, Some(77));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert_eq!(parsed.cli.ipc, IpcMode::Jsonl);
+
+        let snake = ParsedCli::try_parse_from([
+            "termibble",
+            "emit",
+            "--agent",
+            "gemini",
+            "--event",
+            "task_started",
+        ])
+        .expect("snake_case event alias");
+        assert!(matches!(
+            snake.cli.command,
+            Command::Emit {
+                event: Some(EventArg::TaskStarted),
+                state: None,
+                ..
+            }
+        ));
+        let converted: EventKind = EventArg::TaskStarted.into();
+        assert_eq!(converted, EventKind::TaskStarted);
+        assert_eq!(
+            StateArg::Error.to_event_parts(),
+            (EventKind::TaskFailed, Some(AlertKind::Error))
+        );
+
+        assert!(
+            ParsedCli::try_parse_from([
+                "termibble",
+                "emit",
+                "--agent",
+                "codex",
+                "--event",
+                "task_started",
+                "--state",
+                "working",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
