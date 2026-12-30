@@ -13,7 +13,7 @@ Everything is local: no telemetry, no cloud sync, no external network calls, and
 
 - Rust **1.88+** (edition 2024)
 - Windows PowerShell / Windows Terminal (primary), macOS, or Linux
-- For `termibble run codex`: OpenAI Codex CLI with `codex app-server`
+- For `termibble run codex`: OpenAI Codex CLI (`codex` executable on `PATH`; Windows `PATHEXT`/`.exe`/`.cmd` shims are resolved automatically)
 - For Gemini CLI integration: Gemini CLI with synchronous hooks
 
 ## Build
@@ -32,28 +32,33 @@ Optionally install locally with `cargo install --path .` or copy the single rele
 
 ## Quickstart
 
-### Option Alpha frontend: `termibble run codex`
+### PTY-hosted Codex CLI: `termibble run codex`
 
 ```powershell
 termibble run codex
 termibble run --session my-codex --runtime-dir C:\temp\termibble-sessions codex
+termibble run codex --dock bottom --model gpt-5
 ```
 
 ```bash
 termibble run codex
 termibble run --session my-codex --runtime-dir /tmp/termibble-sessions codex
+termibble run codex --dock bottom --model gpt-5
 ```
 
-`run codex` starts `codex app-server`, provides the three-band layout (transcript → Ember → input bar), and injects `TERMIBBLE_SESSION` and `TERMIBBLE_RUNTIME_DIR` into the child so hooks/emits target this exact Termibble instance. Extra arguments after `codex` are forwarded to `codex app-server`. User quit exits 0; a child exit propagates the child's exit code.
+`run codex` hosts the **real interactive `codex` CLI** inside a cross-platform PTY (`portable-pty`: ConPTY on Windows, POSIX PTY on macOS/Linux) and renders its `vt100` screen directly inside Termibble's Ratatui pane — no `codex app-server`, no custom chat box, and no duplicated streaming transcript. Every slash command (`/models`, `/model`, `/status`, `/diff`, `/compact`, …), approval prompt, and Codex shortcut behaves exactly as in standalone Codex. Extra arguments after `codex` are forwarded unchanged to the real CLI.
 
-`run` keys:
+Termibble injects `TERMIBBLE_SESSION` and `TERMIBBLE_RUNTIME_DIR` into the PTY child while running its `IpcBus` in-process, so Codex hooks (`termibble emit --agent codex`) automatically drive Ember through `idle`, `working`, `completed`, `waiting_input`/`error`.
 
-- Type in the input bar; `Enter` submits a prompt; `Backspace` / `Delete` / `Left` / `Right` / `Home` / `End` edit
-- `Up` / `Down` navigate prompt history
-- `PageUp` / `PageDown` (or mouse wheel) scroll the transcript; `Ctrl+Home` / `Ctrl+End` jump
-- When an approval prompt appears: `Y` approves, `N` or `Esc` denies
-- `Esc` clears a non-empty draft, then quits when empty
-- `Ctrl+C` / `Ctrl+Q` quit and restore the terminal
+Layout: `--dock <auto|right|bottom|top>` (default `auto`). At `>= 100` columns, `auto` right-docks Ember bottom-aligned beside Codex at full Standard size (`40×16` cells + 2-col gutter), taking zero vertical rows from Codex. Narrower terminals fall back to a compact bottom strip, then Minimal/Hidden, always with strictly disjoint rectangles.
+
+`run` input:
+
+- All normal keys, Enter, Shift+Enter/Alt+Enter, Tab/BackTab, Backspace, Delete, Esc, arrows, Home/End/PgUp/PgDn, `Ctrl+A..Z` (including `Ctrl+C` → `0x03` and `Ctrl+D` → `0x04`), Alt combos, and bracketed paste are forwarded directly to the PTY.
+- `q` and `Ctrl+C` are **not** stolen from Codex. Termibble exits automatically when Codex exits and propagates the child's exit code.
+- Emergency detach hotkey: `Ctrl+Shift+Q` (restores the terminal and exits 0).
+- Windows press/repeat/release key streams are filtered so `KeyEventKind::Release` never double-types.
+- Terminal resizes are debounced (16–50 ms) and immediately resize the PTY + VT parser so Codex reflows cleanly.
 
 ### Hook-driven companion strip: `termibble watch`
 
@@ -80,7 +85,7 @@ Both `watch` and `run` require an interactive terminal. If stdout is piped/non-T
 | `--name <string>` | `Ember` | Mascot name stored in configuration/metadata (UI remains sprite-only) |
 | `--completion-duration <seconds>` | `150` | Seconds COMPLETED holds before returning to IDLE |
 | `--color <auto\|truecolor\|256\|16\|none>` | `auto` | Force color tier or auto-detect (`NO_COLOR` / `TERM=dumb` honored) |
-| `--compact` | false | Force the compact 3-row Ember tier |
+| `--compact` | false | Force the compact 28×22-pixel (`28×11`-cell) Ember tier |
 | `--reduced-motion` | false | Disable animation frame cycling |
 | `--ipc <both\|tcp\|jsonl>` | `both` | Select loopback TCP, watched JSONL, or both |
 | `--config <path>` | — | Optional TOML config file; CLI flags override file values |
@@ -136,7 +141,7 @@ termibble doctor --runtime-dir C:\temp\termibble-sessions
 
 - TTY status, terminal dimensions, and selected Ember tier (`Standard`/`Compact`/`Minimal`/`Hidden`)
 - Color tier (`TrueColor`/`ANSI-256`/`ANSI-16`/`NoColor`), DEC 2026 synchronized-output support, and UTF-8 half-block suitability
-- Baked sprite integrity (frame counts, `20x10`/`12x6` grids, minimal badges, shared `WAITING_INPUT`/`ERROR` frames, no runtime indicator overlay)
+- Baked sprite integrity (frame counts, `40x32`/`28x22` native-grid dimensions, minimal badges, shared `WAITING_INPUT`/`ERROR` frames, no runtime indicator overlay)
 - Runtime directory resolution, creatability/writability, Unix permission safety, active vs. stale session artifacts (never deleted)
 - Isolated loopback TCP + JSONL self-test in a temporary directory (cleaned up afterward)
 - Presence of `codex` and `gemini` executables on `PATH` (read-only file lookup; binaries are never executed)
@@ -303,90 +308,146 @@ Windows absolute-path JSON example (backslashes must be doubled inside JSON, and
 "command": "\"C:\\Users\\<you>\\bin\\termibble.exe\" emit --agent gemini --stdout json"
 ```
 
-### Codex CLI (`~/.codex/hooks.json` / `.codex/hooks.json` / `config.toml`)
+### Codex CLI (`~/.codex/hooks.json` / `.codex/hooks.json`)
 
 Locations:
 
-- Project: `.codex/hooks.json` or `.codex/config.toml`
-- User global: `~/.codex/hooks.json` or `~/.codex/config.toml` — PowerShell: `$HOME\.codex\`
+- User global: `%USERPROFILE%\.codex\hooks.json` (PowerShell: `$HOME\.codex\hooks.json`); project-level `.codex/hooks.json` is also supported
 
-Termibble's Codex hook translator accepts `hook_event_name`/`event`/`type` names and fields such as `thread-id`/`thread_id`, `seq`, and `error`, covering `session-start`, `user-prompt-submit`, `pre-tool-use`, `post-tool-use`, `exec-approval-requested`, `exec-approval-resolved`, `subagent-start`, `subagent-stop`, `agent-turn-complete`, `stop-failure`, `turn-cancelled`, and `session-end`. Adapt the outer wrapper to your installed Codex CLI version and merge non-destructively:
+Termibble's Codex hook translator accepts real Codex hook payloads (`hook_event_name`, `session_id`, etc.) as well as legacy names (`event`/`type`, `thread-id`/`thread_id`, `seq`, `error`). Merge the entries below into the existing `"hooks"` object non-destructively (keep all your existing hook groups). If `termibble` is not on `PATH`, replace the command with your absolute path, e.g. `& 'C:\Users\<you>\bin\termibble.exe' emit --agent codex; exit $LASTEXITCODE` on Windows:
 
 ```json
 {
   "hooks": {
     "SessionStart": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PreToolUse": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ],
-    "Notification": [
+    "PermissionRequest": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ],
-    "StopFailure": [
+    "Interrupt": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SessionEnd": [
       {
-        "name": "termibble-ember",
-        "type": "command",
-        "command": "termibble emit --agent codex"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "termibble emit --agent codex",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }
 }
 ```
 
-Codex CLI additionally supports a `notify`/hook command in `config.toml`; point that command at `termibble emit --agent codex` while preserving your existing `config.toml` entries. Run `termibble watch --agent codex` alongside Codex CLI to display the state.
+Codex may ask you to trust newly added hooks on first use; approve them or run with `--dangerously-bypass-hook-trust` only after reviewing the commands. Run `termibble watch --agent codex` alongside standalone Codex CLI to display the state without PTY hosting.
 
-When using `termibble run codex`, hooks invoked by the child automatically receive `TERMIBBLE_SESSION` and `TERMIBBLE_RUNTIME_DIR`, so `termibble emit` targets that exact running instance without needing an extra wrapper.
+When using `termibble run codex`, hooks invoked by the PTY child automatically receive `TERMIBBLE_SESSION` and `TERMIBBLE_RUNTIME_DIR`, so `termibble emit` targets that exact running instance without needing an extra wrapper.
 
 ## Privacy & Local-Only Guarantees
 
 - **Loopback only:** IPC binds `127.0.0.1:0` and accepts only loopback peers; JSONL files live under the current user's runtime directory. No `0.0.0.0` binding, no external network access.
 - **No telemetry or cloud:** no analytics, remote logging, sync, or background update checks.
 - **No raw payload persistence:** hook normalization filters raw payloads into a tiny validated event envelope (`v`, `session_id`, `seq`, `agent`, `event`, optional alert/subagent). Prompts, assistant responses, tool inputs, API keys, and stderr contents are never written to session files, emitted events, or debug stderr.
-- **In-memory transcript only:** `run codex` transcript lines exist only in RAM, are capped by a bounded ring buffer, and are sanitized before rendering. Nothing is persisted to disk.
+- **PTY viewport in memory only:** `run codex` renders the child's VT100 screen state in RAM (`vt100::Parser`); no transcript or screen contents are persisted to disk.
 - **Safe doctor diagnostics:** `doctor` reads hook config files only to detect a `termibble` entry (capped at 256 KiB) and never prints file contents, environment secrets, or API keys.
-- **Baked sprites only:** Ember's art is embedded at compile time from `scripts/bake_sprites.py`; there is zero runtime PNG/image loading or runtime `?`/`!`/`Z`/sparkle stamping. `WAITING_INPUT` and `ERROR` share the baked `waiting_input` frames.
+- **Baked sprites only:** Ember's art is embedded at compile time from `scripts/bake_sprites.py` at crisp native-grid resolution (Standard `40×32` px = `40×16` cells; Compact `28×22` px = `28×11` cells); there is zero runtime PNG/image loading or runtime `?`/`!`/`Z`/sparkle stamping. `WAITING_INPUT` and `ERROR` share the baked `waiting_input` frames.
 - **Hook safety:** `termibble emit` exits `0` on hook runtime outcomes and prints no stdout by default so coding-agent hooks never hang or trigger retry loops.
 
 ## Development & Verification
@@ -398,4 +459,4 @@ cargo test
 cargo build --release
 ```
 
-Test suites cover the pure state machine and 150 s timer, baked sprite snapshots across all tiers, loopback TCP + JSONL IPC, Codex/Gemini hook and RPC fixtures, the `tui_shell` layout/rendering/terminal-restore behavior, and `doctor` diagnostics.
+Test suites cover the pure state machine and 150 s timer, crisp baked sprite snapshots/integrity across all tiers, loopback TCP + JSONL IPC, Codex/Gemini hook fixtures, PTY spawn/resize/input/exit-code propagation, Windows `KeyEventKind::Release` filtering, `--dock` layout disjointness, terminal restore, and `doctor` diagnostics.

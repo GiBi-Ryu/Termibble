@@ -37,7 +37,7 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = ColorMode::Auto)]
     pub color: ColorMode,
 
-    /// Force the compact 3-row mascot tier.
+    /// Force the compact 28x22-pixel (28x11-cell) mascot tier.
     #[arg(long, global = true)]
     pub compact: bool,
 
@@ -59,10 +59,20 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Launch the Codex Option Alpha frontend.
+    /// Host the real interactive Codex CLI inside a PTY viewport with Ember docked beside it.
+    ///
+    /// All arguments after `codex` are forwarded to the real interactive
+    /// `codex` CLI (never `codex app-server`). Ember's dock never overlaps
+    /// Codex: `--dock auto` uses a full-size right dock at >= 100 columns and
+    /// a compact bottom strip on narrower terminals. Press `Ctrl+Shift+Q` as
+    /// the emergency detach hotkey; every other key (including `q` and
+    /// `Ctrl+C`) is forwarded directly to Codex.
     Run {
         #[arg(value_enum, default_value_t = RunAgent::Codex)]
         agent: RunAgent,
+        /// Where to dock Ember around the Codex PTY pane.
+        #[arg(long, value_enum, default_value_t = DockMode::Auto)]
+        dock: DockMode,
         /// Claim a specific Termibble runtime session id.
         #[arg(long, value_name = "SESSION_ID")]
         session: Option<String>,
@@ -126,6 +136,15 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RunAgent {
     Codex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum DockMode {
+    #[default]
+    Auto,
+    Right,
+    Bottom,
+    Top,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -387,10 +406,8 @@ pub struct ParsedCli {
 
 impl ParsedCli {
     pub fn parse() -> Self {
-        let matches = Cli::command().get_matches();
-        let overrides = CliOverrides::from_matches(&matches);
-        let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-        Self { cli, overrides }
+        let args = normalize_cli_args(std::env::args_os().collect());
+        Self::try_parse_from(args).unwrap_or_else(|error| error.exit())
     }
 
     pub fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
@@ -398,11 +415,55 @@ impl ParsedCli {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let matches = Cli::command().try_get_matches_from(itr)?;
+        let args = normalize_cli_args(itr.into_iter().map(Into::into).collect());
+        let matches = Cli::command().try_get_matches_from(args)?;
         let overrides = CliOverrides::from_matches(&matches);
         let cli = Cli::from_arg_matches(&matches)?;
         Ok(Self { cli, overrides })
     }
+}
+
+/// `run` forwards every argument after `codex` to the real CLI, including
+/// hyphenated flags. Lift Termibble's own `--dock` flag ahead of the positional
+/// agent so both `termibble run --dock right codex` and
+/// `termibble run codex --dock right` behave identically.
+fn normalize_cli_args(mut args: Vec<OsString>) -> Vec<OsString> {
+    let Some(run_index) = args.iter().position(|arg| arg == "run") else {
+        return args;
+    };
+    let separator = args
+        .iter()
+        .position(|arg| arg == "--")
+        .filter(|index| *index > run_index);
+    let search_end = separator.unwrap_or(args.len());
+
+    let mut dock_tokens = Vec::new();
+    let mut kept = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        if index > run_index && index < search_end {
+            let text = args[index].to_string_lossy();
+            if text == "--dock" && index + 1 < search_end {
+                dock_tokens.push(args[index].clone());
+                dock_tokens.push(args[index + 1].clone());
+                index += 2;
+                continue;
+            }
+            if text.starts_with("--dock=") {
+                dock_tokens.push(args[index].clone());
+                index += 1;
+                continue;
+            }
+        }
+        kept.push(args[index].clone());
+        index += 1;
+    }
+    if !dock_tokens.is_empty() {
+        let insert_at = run_index + 1;
+        kept.splice(insert_at..insert_at, dock_tokens);
+    }
+    args = kept;
+    args
 }
 
 pub fn load_config_file(path: impl AsRef<Path>) -> Result<FileConfig, Box<dyn Error>> {
@@ -501,16 +562,33 @@ mod tests {
         match run_with_session.cli.command {
             Command::Run {
                 agent,
+                dock,
                 session,
                 runtime_dir,
                 args,
             } => {
                 assert_eq!(agent, RunAgent::Codex);
+                assert_eq!(dock, DockMode::Auto);
                 assert_eq!(session.as_deref(), Some("run-session"));
                 assert_eq!(runtime_dir, Some(PathBuf::from("C:\\tmp\\termibble")));
                 assert_eq!(args, vec!["--model".to_owned(), "test".to_owned()]);
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+
+        for (spelling, expected) in [
+            ("auto", DockMode::Auto),
+            ("right", DockMode::Right),
+            ("bottom", DockMode::Bottom),
+            ("top", DockMode::Top),
+        ] {
+            let parsed =
+                ParsedCli::try_parse_from(["termibble", "run", "codex", "--dock", spelling])
+                    .expect("valid dock mode");
+            match parsed.cli.command {
+                Command::Run { dock, .. } => assert_eq!(dock, expected),
+                other => panic!("unexpected command: {other:?}"),
+            }
         }
 
         let watch = ParsedCli::try_parse_from([

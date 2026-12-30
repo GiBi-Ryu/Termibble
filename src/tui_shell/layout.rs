@@ -1,26 +1,35 @@
 use ratatui::layout::Rect;
 
+use crate::cli::DockMode;
 use crate::sprite_engine::{SpriteTier, select_tier};
 
 pub const RESIZE_DEBOUNCE_MIN_MS: u64 = 16;
 pub const RESIZE_DEBOUNCE_MAX_MS: u64 = 50;
 pub const DEFAULT_RESIZE_DEBOUNCE_MS: u64 = 30;
-pub const INPUT_BAND_HEIGHT: u16 = 1;
+
+/// Auto mode docks Ember on the right once the terminal is wide enough for a
+/// crisp Standard sprite beside a comfortable Codex viewport.
+pub const RUN_AUTO_RIGHT_MIN_COLS: u16 = 100;
+/// Two-column gutter between Codex and a right-docked Ember.
+pub const RUN_RIGHT_DOCK_PADDING: u16 = 2;
+/// Minimum Codex pane width preserved when choosing a right-docked tier.
+pub const RUN_MIN_CODEX_COLS: u16 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LayoutRects {
+pub struct RunLayout {
     pub area: Rect,
     pub tier: SpriteTier,
-    pub transcript: Rect,
+    pub codex: Rect,
     pub mascot: Rect,
-    pub input: Rect,
 }
 
-impl LayoutRects {
+impl RunLayout {
     pub fn is_disjoint(&self) -> bool {
-        !rects_overlap(self.transcript, self.mascot)
-            && !rects_overlap(self.transcript, self.input)
-            && !rects_overlap(self.mascot, self.input)
+        !rects_overlap(self.codex, self.mascot)
+    }
+
+    pub fn covers_area(&self) -> bool {
+        self.codex.union(self.mascot) == self.area
     }
 }
 
@@ -31,36 +40,181 @@ pub struct WatchLayout {
     pub mascot: Rect,
 }
 
-pub fn solve(area: Rect, force_compact: bool, show_input: bool) -> LayoutRects {
-    let tier = select_tier(area.width, area.height, force_compact);
-    let mascot_height = tier.cell_dimensions().1.min(area.height);
-    let input_height = if show_input {
-        INPUT_BAND_HEIGHT.min(area.height)
-    } else {
-        0
+pub fn solve_run(area: Rect, dock: DockMode, force_compact: bool) -> RunLayout {
+    if area.width == 0 || area.height == 0 {
+        return RunLayout {
+            area,
+            tier: SpriteTier::Hidden,
+            codex: area,
+            mascot: Rect::new(area.x, area.y, 0, 0),
+        };
+    }
+
+    let arrangement = match dock {
+        DockMode::Auto => {
+            if !force_compact && auto_prefers_right(area) {
+                DockMode::Right
+            } else {
+                DockMode::Bottom
+            }
+        }
+        explicit => explicit,
     };
-    let transcript_height = area
-        .height
-        .saturating_sub(mascot_height)
-        .saturating_sub(input_height);
 
-    let transcript = Rect::new(area.x, area.y, area.width, transcript_height);
-    let mascot_y = area.y.saturating_add(transcript_height);
-    let mascot = Rect::new(area.x, mascot_y, area.width, mascot_height);
-    let input_y = mascot_y.saturating_add(mascot_height);
-    let input = Rect::new(area.x, input_y, area.width, input_height);
+    match arrangement {
+        DockMode::Right => solve_right_dock(area, force_compact),
+        DockMode::Top => solve_vertical_dock(area, true, force_compact, dock != DockMode::Auto),
+        DockMode::Bottom | DockMode::Auto => {
+            solve_vertical_dock(area, false, force_compact, dock != DockMode::Auto)
+        }
+    }
+}
 
-    LayoutRects {
+fn auto_prefers_right(area: Rect) -> bool {
+    let (standard_width, standard_height) = SpriteTier::Standard.cell_dimensions();
+    area.width >= RUN_AUTO_RIGHT_MIN_COLS
+        && area.height >= standard_height
+        && area.width
+            >= standard_width
+                .saturating_add(RUN_RIGHT_DOCK_PADDING)
+                .saturating_add(RUN_MIN_CODEX_COLS)
+}
+
+fn right_dock_tier(area: Rect, force_compact: bool) -> SpriteTier {
+    if area.width < 25 || area.height < 8 {
+        return SpriteTier::Hidden;
+    }
+
+    let fits = |tier: SpriteTier| -> bool {
+        let (width, height) = tier.cell_dimensions();
+        let dock_width = width.saturating_add(RUN_RIGHT_DOCK_PADDING);
+        height >= 1
+            && area.height >= height
+            && area.width >= dock_width.saturating_add(RUN_MIN_CODEX_COLS)
+    };
+
+    if force_compact {
+        if fits(SpriteTier::Compact) {
+            return SpriteTier::Compact;
+        }
+        return if fits(SpriteTier::Minimal) {
+            SpriteTier::Minimal
+        } else {
+            SpriteTier::Hidden
+        };
+    }
+
+    for tier in [
+        SpriteTier::Standard,
+        SpriteTier::Compact,
+        SpriteTier::Minimal,
+    ] {
+        if fits(tier) {
+            return tier;
+        }
+    }
+    SpriteTier::Hidden
+}
+
+fn solve_right_dock(area: Rect, force_compact: bool) -> RunLayout {
+    let tier = right_dock_tier(area, force_compact);
+    if tier == SpriteTier::Hidden {
+        return RunLayout {
+            area,
+            tier,
+            codex: area,
+            mascot: Rect::new(area.x, area.y, 0, 0),
+        };
+    }
+
+    let (cell_width, cell_height) = tier.cell_dimensions();
+    let dock_width = cell_width
+        .saturating_add(RUN_RIGHT_DOCK_PADDING)
+        .min(area.width);
+    let mascot_height = cell_height.min(area.height);
+    let codex_width = area.width.saturating_sub(dock_width);
+
+    let codex = Rect::new(area.x, area.y, codex_width, area.height);
+    let mascot = Rect::new(
+        area.x.saturating_add(codex_width),
+        area.y
+            .saturating_add(area.height.saturating_sub(mascot_height)),
+        dock_width,
+        mascot_height,
+    );
+    RunLayout {
         area,
         tier,
-        transcript,
+        codex,
         mascot,
-        input,
+    }
+}
+
+fn solve_vertical_dock(
+    area: Rect,
+    top: bool,
+    force_compact: bool,
+    allow_standard: bool,
+) -> RunLayout {
+    let mut tier = select_tier(area.width, area.height, force_compact);
+    if !allow_standard && tier == SpriteTier::Standard {
+        // Auto/narrow fallback uses a compact bottom strip so Codex keeps a
+        // comfortable number of rows instead of losing a tall Standard dock.
+        tier = SpriteTier::Compact;
+    }
+
+    if tier == SpriteTier::Hidden {
+        return RunLayout {
+            area,
+            tier,
+            codex: area,
+            mascot: Rect::new(area.x, area.y, 0, 0),
+        };
+    }
+
+    let (_, cell_height) = tier.cell_dimensions();
+    let mascot_height = cell_height.min(area.height);
+    let codex_height = area.height.saturating_sub(mascot_height);
+
+    let (mascot, codex) = if top {
+        (
+            Rect::new(area.x, area.y, area.width, mascot_height),
+            Rect::new(
+                area.x,
+                area.y.saturating_add(mascot_height),
+                area.width,
+                codex_height,
+            ),
+        )
+    } else {
+        (
+            Rect::new(
+                area.x,
+                area.y.saturating_add(codex_height),
+                area.width,
+                mascot_height,
+            ),
+            Rect::new(area.x, area.y, area.width, codex_height),
+        )
+    };
+
+    RunLayout {
+        area,
+        tier,
+        codex,
+        mascot,
     }
 }
 
 pub fn solve_watch(area: Rect, force_compact: bool) -> WatchLayout {
     let tier = select_tier(area.width, area.height, force_compact);
+    if tier == SpriteTier::Hidden || area.width == 0 || area.height == 0 {
+        return WatchLayout {
+            area,
+            tier,
+            mascot: Rect::new(area.x, area.y, 0, 0),
+        };
+    }
     let mascot_height = tier.cell_dimensions().1.min(area.height);
     let mascot_y = area
         .y

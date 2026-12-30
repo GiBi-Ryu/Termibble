@@ -4,9 +4,9 @@
 Reads finalized source artwork from:
     assets/sprites/ember/<state>/frame-*.png
 
-Pre-processes each PNG (background/gap cleanup, shared cross-state scale,
-bottom paw-baseline alignment, crisp mode sampling, palette quantization) and
-generates:
+Pre-processes each PNG (native art-block grid detection, background/gap cleanup,
+shared cross-state scale, bottom paw-baseline alignment, forward native-grid
+sampling, palette quantization) and generates:
     src/sprite_engine/frames.rs
 
 Runtime Termibble code performs zero PNG loading. This script requires Pillow
@@ -25,7 +25,6 @@ import math
 import os
 import re
 import sys
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,10 +46,13 @@ EXPECTED_FRAME_COUNTS = {
     "waiting_input": 4,
 }
 
-STANDARD_WIDTH = 20
-STANDARD_HEIGHT = 10
-COMPACT_WIDTH = 12
-COMPACT_HEIGHT = 6
+# Ember's source artwork is a 64x64 native pixel grid upscaled with a crisp
+# 32px block stride on the 2048x2048 PNG canvas. Standard and Compact are
+# baked directly from that native grid with one shared per-tier scale factor.
+STANDARD_WIDTH = 40
+STANDARD_HEIGHT = 32
+COMPACT_WIDTH = 28
+COMPACT_HEIGHT = 22
 
 # Index 0 is always transparent. Keep this table synchronized with palette.rs.
 PALETTE = [
@@ -92,10 +94,12 @@ WORD_NUMBERS = {
 }
 WORD_NAMES = {value: key for key, value in WORD_NUMBERS.items()}
 
-SOURCE_SAMPLE_OFFSETS = (-0.36, -0.18, 0.0, 0.18, 0.36)
-MAX_GLINT_AREA = 512
+MIN_BLOCK_STRIDE = 4
+MAX_BLOCK_STRIDE = 128
+MIN_STRIDE_CORRELATION = 0.5
+MAX_NATIVE_GLINT_BLOCKS = 2
 GLINT_DARK_THRESHOLD = 0.35
-GLINT_DARK_PATCH_RADIUS = 20
+GLINT_DARK_PATCH_RADIUS = 2
 
 
 class BakeError(RuntimeError):
@@ -110,10 +114,8 @@ class FrameSource:
 
 
 @dataclass
-class CleanFrame:
+class NativeFrame:
     source: FrameSource
-    rgb: np.ndarray
-    foreground: np.ndarray
     tokens: np.ndarray
     bbox: tuple[int, int, int, int]
     glints: list[tuple[int, int]]
@@ -245,50 +247,98 @@ def connected_components(mask: np.ndarray) -> list[list[tuple[int, int]]]:
     return components
 
 
-def quantize_foreground(
-    rgb: np.ndarray, foreground: np.ndarray
-) -> np.ndarray:
+def detect_block_stride(image: Image.Image) -> int:
+    """Detect the crisp native art-block stride via gradient autocorrelation."""
+    rgba = np.asarray(image.convert("RGBA"), dtype=np.float32)
+    height, width = rgba.shape[:2]
+    if width < MIN_BLOCK_STRIDE * 4 or height < MIN_BLOCK_STRIDE * 4:
+        raise BakeError(f"Source frame too small for native-grid detection: {image.size}")
+
+    gx = np.abs(np.diff(rgba, axis=1)).sum(axis=(0, 2))
+    gy = np.abs(np.diff(rgba, axis=0)).sum(axis=(1, 2))
+
+    def best_period(signal: np.ndarray) -> tuple[float, int]:
+        centered = signal - signal.mean()
+        best_corr = -1.0
+        best_period_value = 0
+        limit = min(MAX_BLOCK_STRIDE, min(width, height) // 4)
+        for period in range(MIN_BLOCK_STRIDE, limit + 1):
+            if width % period != 0 or height % period != 0:
+                continue
+            first = centered[:-period]
+            second = centered[period:]
+            denom = math.sqrt(
+                float((first * first).sum() * (second * second).sum())
+            )
+            if denom <= 1e-9:
+                continue
+            corr = float((first * second).sum()) / denom
+            if corr > best_corr + 1e-6:
+                best_corr = corr
+                best_period_value = period
+        return best_corr, best_period_value
+
+    corr_x, period_x = best_period(gx)
+    corr_y, period_y = best_period(gy)
+    candidates = [
+        (corr, period)
+        for corr, period in ((corr_x, period_x), (corr_y, period_y))
+        if period > 0 and corr >= MIN_STRIDE_CORRELATION
+    ]
+    if not candidates:
+        raise BakeError(
+            "Could not detect a crisp native art-block grid in the source PNGs."
+        )
+    # Both axes should agree for chunky square pixel art; prefer the smaller
+    # period when one axis misses a beat (e.g. 64px detected instead of 32px).
+    stride = min(period for _, period in candidates)
+    if width % stride != 0 or height % stride != 0:
+        raise BakeError(
+            f"Detected block stride {stride} does not divide source size {width}x{height}."
+        )
+    return stride
+
+
+def quantize_native_pixels(rgb: np.ndarray, foreground: np.ndarray) -> np.ndarray:
     tokens = np.zeros(foreground.shape, dtype=np.uint8)
     pixels = rgb[foreground].astype(np.int32)
+    if len(pixels) == 0:
+        return tokens
     palette = PALETTE_RGB[1:]
-    result = np.empty(len(pixels), dtype=np.uint8)
-
-    chunk_size = 200_000
-    for start in range(0, len(pixels), chunk_size):
-        chunk = pixels[start : start + chunk_size]
-        difference = chunk[:, None, :] - palette[None, :, :]
-        distances = (difference * difference).sum(axis=2)
-        result[start : start + len(chunk)] = 1 + np.argmin(distances, axis=1).astype(
-            np.uint8
-        )
-
-    tokens[foreground] = result
+    difference = pixels[:, None, :] - palette[None, :, :]
+    distances = (difference * difference).sum(axis=2)
+    tokens[foreground] = 1 + np.argmin(distances, axis=1).astype(np.uint8)
     return tokens
 
 
-def clean_frame(source: FrameSource) -> CleanFrame:
-    image = Image.open(source.path).convert("RGBA")
-    rgba = np.asarray(image, dtype=np.uint8)
+def clean_native_frame(source: FrameSource, image: Image.Image, stride: int) -> NativeFrame:
+    """Sample each native art block at its center and clean backgrounds/gaps."""
+    rgba = np.asarray(image.convert("RGBA"), dtype=np.int32)
     height, width = rgba.shape[:2]
-    rgb = rgba[:, :, :3]
-    alpha = rgba[:, :, 3]
+    blocks_y = height // stride
+    blocks_x = width // stride
+    blocks = rgba.reshape(blocks_y, stride, blocks_x, stride, 4)
+
+    center = stride // 2
+    start = max(0, center - 1)
+    end = min(stride, center + 2)
+    patch = blocks[:, start:end, :, start:end, :]
+    rgb = patch[:, :, :, :, :3].mean(axis=(1, 3))
+    alpha = patch[:, :, :, :, 3].mean(axis=(1, 3))
     foreground = alpha >= 128
 
-    channel_min = np.min(rgb, axis=2)
-    channel_max = np.max(rgb, axis=2)
-    # Neutral white only: warm cream fur (R-B >= ~31) never enters this mask.
+    channel_min = rgb.min(axis=2)
+    channel_max = rgb.max(axis=2)
+    # Neutral white only: warm cream fur never enters this mask.
     near_white = foreground & (channel_min >= 236) & ((channel_max - channel_min) <= 20)
 
     removed_border = 0
     removed_gaps = 0
-    glints: list[tuple[int, int]] = []
+    glint_candidates: list[tuple[int, int]] = []
 
-    # Border flood-fill over neutral-white candidates. Transparent source pixels
-    # are already outside the foreground mask, so both forms of background are
-    # stripped without touching warm cream fur.
     for component in connected_components(near_white):
         touches_border = any(
-            x == 0 or x == width - 1 or y == 0 or y == height - 1
+            x == 0 or x == blocks_x - 1 or y == 0 or y == blocks_y - 1
             for x, y in component
         )
         if touches_border:
@@ -298,41 +348,69 @@ def clean_frame(source: FrameSource) -> CleanFrame:
             continue
 
         area = len(component)
-        if area > MAX_GLINT_AREA:
-            for x, y in component:
-                foreground[y, x] = False
-            removed_gaps += area
-            continue
-
         cx = round(sum(x for x, _ in component) / area)
         cy = round(sum(y for _, y in component) / area)
         y0 = max(0, cy - GLINT_DARK_PATCH_RADIUS)
-        y1 = min(height, cy + GLINT_DARK_PATCH_RADIUS + 1)
+        y1 = min(blocks_y, cy + GLINT_DARK_PATCH_RADIUS + 1)
         x0 = max(0, cx - GLINT_DARK_PATCH_RADIUS)
-        x1 = min(width, cx + GLINT_DARK_PATCH_RADIUS + 1)
+        x1 = min(blocks_x, cx + GLINT_DARK_PATCH_RADIUS + 1)
         patch_foreground = foreground[y0:y1, x0:x1]
         patch_rgb = rgb[y0:y1, x0:x1]
         foreground_count = int(patch_foreground.sum())
+        dark_count = 0
         if foreground_count:
             dark_count = int(
-                (
-                    patch_foreground
-                    & (np.max(patch_rgb, axis=2) < 110)
-                ).sum()
+                (patch_foreground & (np.max(patch_rgb, axis=2) < 110)).sum()
             )
-            if dark_count / foreground_count >= GLINT_DARK_THRESHOLD:
-                glints.append((cx, cy))
+        is_glint = (
+            area <= MAX_NATIVE_GLINT_BLOCKS
+            and foreground_count > 0
+            and dark_count / foreground_count >= GLINT_DARK_THRESHOLD
+        )
+        if is_glint:
+            glint_candidates.append((cx, cy))
+        else:
+            for x, y in component:
+                foreground[y, x] = False
+            removed_gaps += area
 
-    ys, xs = np.where(foreground)
-    if len(xs) == 0:
+    if not foreground.any():
         raise BakeError(f"Frame became empty after cleanup: {source.path}")
-    bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-    tokens = quantize_foreground(rgb, foreground)
 
-    return CleanFrame(
+    tokens = quantize_native_pixels(rgb, foreground)
+
+    # Locate tiny cream eye glints/highlights on the native grid so the
+    # forward sampler never loses them to a colliding outline pixel.
+    cream_index = TOKEN_CHARS.index("C")
+    charcoal_index = TOKEN_CHARS.index("K")
+    brown_index = TOKEN_CHARS.index("B")
+    glints: list[tuple[int, int]] = list(glint_candidates)
+    for y in range(blocks_y):
+        for x in range(blocks_x):
+            if int(tokens[y, x]) != cream_index:
+                continue
+            neighbors = 0
+            dark = 0
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nx = x + dx
+                    ny = y + dy
+                    if nx < 0 or nx >= blocks_x or ny < 0 or ny >= blocks_y:
+                        continue
+                    neighbors += 1
+                    neighbor_token = int(tokens[ny, nx])
+                    if neighbor_token in (charcoal_index, brown_index):
+                        dark += 1
+            if neighbors and dark >= 5 and dark * 2 >= neighbors:
+                glints.append((x, y))
+
+    ys, xs = np.where(tokens > 0)
+    bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+
+    return NativeFrame(
         source=source,
-        rgb=rgb,
-        foreground=foreground,
         tokens=tokens,
         bbox=bbox,
         glints=glints,
@@ -341,63 +419,95 @@ def clean_frame(source: FrameSource) -> CleanFrame:
     )
 
 
-def bake_standard_grid(
-    frame: CleanFrame,
+def map_native_to_grid(
+    frame: NativeFrame,
+    *,
+    width: int,
+    height: int,
     scale: float,
     anchor_x: float,
-    bounce: int,
-    baseline_ref: int,
+    baseline_src: int,
+    bounce_px: int = 0,
 ) -> np.ndarray:
-    height, width = STANDARD_HEIGHT, STANDARD_WIDTH
+    """Forward-map native art blocks onto the target grid by block center.
+
+    Collisions resolve with the palette priority table (charcoal outlines and
+    accent glyphs win over fills), and cream glints are restored explicitly so
+    no 1-px eye highlight disappears when the shared scale is below 1:1.
+    """
     grid = np.zeros((height, width), dtype=np.uint8)
-    step = 1.0 / scale
+    if width <= 0 or height <= 0:
+        return grid
 
-    for gy in range(height):
-        target_y = gy + 0.5
-        source_y = baseline_ref - ((height - bounce) - target_y) / scale
-        for gx in range(width):
-            target_x = gx + 0.5
-            source_x = anchor_x + (target_x - width / 2.0) / scale
-            counts: Counter[int] = Counter()
+    def map_x(source_x: int) -> int:
+        return int(math.floor((source_x + 0.5 - anchor_x) * scale + width / 2.0))
 
-            for offset_y in SOURCE_SAMPLE_OFFSETS:
-                sample_y = int(round(source_y + offset_y * step))
-                if sample_y < 0 or sample_y >= frame.tokens.shape[0]:
-                    continue
-                for offset_x in SOURCE_SAMPLE_OFFSETS:
-                    sample_x = int(round(source_x + offset_x * step))
-                    if sample_x < 0 or sample_x >= frame.tokens.shape[1]:
-                        continue
-                    token = int(frame.tokens[sample_y, sample_x])
-                    if token:
-                        counts[token] += 1
-
-            if counts:
-                grid[gy, gx] = max(
-                    counts,
-                    key=lambda token: (
-                        counts[token],
-                        TOKEN_PRIORITY[TOKEN_CHARS[token]],
-                    ),
-                )
-
-    # Keep tiny neutral-white eye glints/highlights that would otherwise be
-    # lost inside a larger downsampling stencil.
-    amber_index = TOKEN_CHARS.index("Y")
-    cream_index = TOKEN_CHARS.index("C")
-    for source_x, source_y in frame.glints:
-        gx = int(math.floor((source_x - anchor_x) * scale + width / 2.0))
-        gy = int(
-            math.floor(
-                (height - bounce) - (baseline_ref - source_y) * scale
-            )
+    def map_y(source_y: int) -> int:
+        return (
+            int(math.floor(height - (baseline_src - (source_y + 0.5)) * scale))
+            - bounce_px
         )
-        if 0 <= gx < width and 0 <= gy < height:
-            current = int(grid[gy, gx])
-            if current not in (0, amber_index):
-                grid[gy, gx] = cream_index
 
+    ys, xs = np.where(frame.tokens > 0)
+    for source_y, source_x in zip(ys.tolist(), xs.tolist()):
+        token = int(frame.tokens[source_y, source_x])
+        grid_x = map_x(source_x)
+        grid_y = map_y(source_y)
+        if not (0 <= grid_x < width and 0 <= grid_y < height):
+            continue
+        current = int(grid[grid_y, grid_x])
+        if TOKEN_PRIORITY[TOKEN_CHARS[token]] > TOKEN_PRIORITY[TOKEN_CHARS[current]]:
+            grid[grid_y, grid_x] = token
+
+    cream = TOKEN_CHARS.index("C")
+    dark_tokens = (TOKEN_CHARS.index("K"), TOKEN_CHARS.index("B"))
+    for source_x, source_y in frame.glints:
+        grid_x = map_x(source_x)
+        grid_y = map_y(source_y)
+        if 0 <= grid_x < width and 0 <= grid_y < height:
+            current = int(grid[grid_y, grid_x])
+            if current == 0 or current in dark_tokens:
+                grid[grid_y, grid_x] = cream
     return grid
+
+
+def bake_tier(
+    cleaned: dict[str, list[NativeFrame]],
+    *,
+    width: int,
+    height: int,
+    union_bbox: tuple[int, int, int, int],
+) -> tuple[dict[str, list[np.ndarray]], float, float]:
+    union_min_x, union_min_y, union_max_x, union_max_y = union_bbox
+    union_width = union_max_x - union_min_x + 1
+    union_height = union_max_y - union_min_y + 1
+    scale = min(width / union_width, height / union_height)
+    anchor_x = (union_min_x + union_max_x + 1) / 2.0
+
+    grids: dict[str, list[np.ndarray]] = {}
+    for state in STATE_ORDER:
+        state_frames = cleaned[state]
+        state_max_bottom = max(frame.bbox[3] for frame in state_frames)
+        state_grids = []
+        for frame in state_frames:
+            baseline_src = frame.bbox[3] + 1
+            # Lock every frame to the same bottom paw baseline. In WORKING,
+            # frames whose paws sit one native block higher are shifted up one
+            # target pixel so the 1-px running bounce survives every tier.
+            bounce_px = 1 if state == "working" and frame.bbox[3] < state_max_bottom else 0
+            state_grids.append(
+                map_native_to_grid(
+                    frame,
+                    width=width,
+                    height=height,
+                    scale=scale,
+                    anchor_x=anchor_x,
+                    baseline_src=baseline_src,
+                    bounce_px=bounce_px,
+                )
+            )
+        grids[state] = state_grids
+    return grids, scale, anchor_x
 
 
 def grid_to_rows(grid: np.ndarray) -> list[str]:
@@ -419,60 +529,65 @@ def bake_all(
     assets_root: Path,
 ) -> tuple[
     dict[str, list[np.ndarray]],
+    dict[str, list[np.ndarray]],
     dict[str, object],
 ]:
     frame_sources = discover_frames(assets_root)
-    cleaned: dict[str, list[CleanFrame]] = {
-        state: [clean_frame(source) for source in frame_sources[state]]
-        for state in STATE_ORDER
-    }
+
+    first_source = frame_sources[STATE_ORDER[0]][0]
+    first_image = Image.open(first_source.path)
+    stride = detect_block_stride(first_image)
+    expected_size = first_image.size
+
+    cleaned: dict[str, list[NativeFrame]] = {}
+    for state in STATE_ORDER:
+        state_frames = []
+        for source in frame_sources[state]:
+            image = Image.open(source.path)
+            if image.size != expected_size:
+                raise BakeError(
+                    f"Source frame size mismatch for {source.path}: "
+                    f"{image.size[0]}x{image.size[1]} != "
+                    f"{expected_size[0]}x{expected_size[1]}"
+                )
+            state_frames.append(clean_native_frame(source, image, stride))
+        cleaned[state] = state_frames
 
     all_boxes = [
-        frame.bbox
-        for state in STATE_ORDER
-        for frame in cleaned[state]
+        frame.bbox for state in STATE_ORDER for frame in cleaned[state]
     ]
-    union_min_x = min(box[0] for box in all_boxes)
-    union_min_y = min(box[1] for box in all_boxes)
-    union_max_x = max(box[2] for box in all_boxes)
-    union_max_y = max(box[3] for box in all_boxes)
-    union_width = union_max_x - union_min_x + 1
-    union_height = union_max_y - union_min_y + 1
-    scale = min(
-        STANDARD_WIDTH / union_width,
-        STANDARD_HEIGHT / union_height,
+    union_bbox = (
+        min(box[0] for box in all_boxes),
+        min(box[1] for box in all_boxes),
+        max(box[2] for box in all_boxes),
+        max(box[3] for box in all_boxes),
     )
-    anchor_x = (union_min_x + union_max_x + 1) / 2.0
+    union_width = union_bbox[2] - union_bbox[0] + 1
+    union_height = union_bbox[3] - union_bbox[1] + 1
 
-    grids: dict[str, list[np.ndarray]] = {}
-    for state in STATE_ORDER:
-        state_frames = cleaned[state]
-        state_bottom = max(frame.bbox[3] for frame in state_frames)
-        state_grids = []
-        for frame in state_frames:
-            baseline_ref = frame.bbox[3]
-            bounce = 0
-            if state == "working":
-                offset_px = (state_bottom - frame.bbox[3]) * scale
-                if offset_px > 0.05:
-                    bounce = max(1, math.ceil(offset_px))
-                    baseline_ref = state_bottom
-            state_grids.append(
-                bake_standard_grid(
-                    frame=frame,
-                    scale=scale,
-                    anchor_x=anchor_x,
-                    bounce=bounce,
-                    baseline_ref=baseline_ref,
-                )
-            )
-        grids[state] = state_grids
+    standard_grids, standard_scale, standard_anchor = bake_tier(
+        cleaned,
+        width=STANDARD_WIDTH,
+        height=STANDARD_HEIGHT,
+        union_bbox=union_bbox,
+    )
+    compact_grids, compact_scale, compact_anchor = bake_tier(
+        cleaned,
+        width=COMPACT_WIDTH,
+        height=COMPACT_HEIGHT,
+        union_bbox=union_bbox,
+    )
 
     metadata: dict[str, object] = {
-        "scale": scale,
+        "native_stride": stride,
+        "native_grid": (expected_size[0] // stride, expected_size[1] // stride),
         "union_width": union_width,
         "union_height": union_height,
-        "anchor_x": anchor_x,
+        "union_bbox": union_bbox,
+        "scale": standard_scale,
+        "anchor_x": standard_anchor,
+        "compact_scale": compact_scale,
+        "compact_anchor_x": compact_anchor,
         "palette_count": len(PALETTE),
         "source_files": {
             state: [frame.source.path.name for frame in cleaned[state]]
@@ -492,14 +607,16 @@ def bake_all(
             len(frame.glints) for state in STATE_ORDER for frame in cleaned[state]
         ),
     }
-    return grids, metadata
+    return standard_grids, compact_grids, metadata
 
 
 RUST_TEMPLATE = r'''// @generated by scripts/bake_sprites.py -- do not edit manually.
 //
-// Source: assets/sprites/ember/<state>/frame-*.png
+// Source: assets/sprites/ember/<state>/frame-*.png (__NATIVE_GRID__ native art
+// blocks at __NATIVE_STRIDE__px stride, sampled on block centers).
 // Offline pipeline: border/interior white cleanup, shared cross-state scale,
-// bottom paw-baseline alignment, crisp mode sampling, indexed palette baking.
+// bottom paw-baseline alignment, native-grid forward sampling, indexed palette.
+// Standard: __STANDARD__ px (__STANDARD_CELLS__ cells); Compact: __COMPACT__ px (__COMPACT_CELLS__ cells).
 // Palette entries: __PALETTE_SUMMARY__
 //
 // Zero runtime PNG loading: all frames are embedded palette-token grids.
@@ -511,10 +628,10 @@ use std::fmt;
 use crate::core_state::{AlertKind, PetState};
 use crate::sprite_engine::palette::PixelToken;
 
-pub const STANDARD_PIXEL_WIDTH: usize = 20;
-pub const STANDARD_PIXEL_HEIGHT: usize = 10;
-pub const COMPACT_PIXEL_WIDTH: usize = 12;
-pub const COMPACT_PIXEL_HEIGHT: usize = 6;
+pub const STANDARD_PIXEL_WIDTH: usize = __STANDARD_WIDTH__;
+pub const STANDARD_PIXEL_HEIGHT: usize = __STANDARD_HEIGHT__;
+pub const COMPACT_PIXEL_WIDTH: usize = __COMPACT_WIDTH__;
+pub const COMPACT_PIXEL_HEIGHT: usize = __COMPACT_HEIGHT__;
 pub const MINIMAL_CELL_WIDTH: u16 = 10;
 
 pub const IDLE_FRAME_COUNT: usize = 4;
@@ -541,8 +658,11 @@ impl SpriteTier {
 
     pub const fn cell_dimensions(self) -> (u16, u16) {
         match self {
-            Self::Standard => (20, 5),
-            Self::Compact => (12, 3),
+            Self::Standard => (
+                STANDARD_PIXEL_WIDTH as u16,
+                STANDARD_PIXEL_HEIGHT as u16 / 2,
+            ),
+            Self::Compact => (COMPACT_PIXEL_WIDTH as u16, COMPACT_PIXEL_HEIGHT as u16 / 2),
             Self::Minimal => (MINIMAL_CELL_WIDTH, 1),
             Self::Hidden => (0, 0),
         }
@@ -702,23 +822,12 @@ const WAITING_INPUT_STANDARD: [[&str; STANDARD_PIXEL_HEIGHT]; WAITING_INPUT_FRAM
 const ERROR_STANDARD: [[&str; STANDARD_PIXEL_HEIGHT]; WAITING_INPUT_FRAME_COUNT] =
     WAITING_INPUT_STANDARD;
 
-const COMPACT_X_BANDS: [(usize, usize); COMPACT_PIXEL_WIDTH] = [
-    (0, 2),
-    (2, 4),
-    (4, 5),
-    (5, 7),
-    (7, 8),
-    (8, 10),
-    (10, 11),
-    (11, 13),
-    (13, 15),
-    (15, 16),
-    (16, 17),
-    (17, 20),
-];
-
-const COMPACT_Y_BANDS: [(usize, usize); COMPACT_PIXEL_HEIGHT] =
-    [(0, 1), (1, 2), (2, 4), (4, 6), (6, 8), (8, 10)];
+const IDLE_COMPACT: [[&str; COMPACT_PIXEL_HEIGHT]; IDLE_FRAME_COUNT] = __IDLE_COMPACT__;
+const WORKING_COMPACT: [[&str; COMPACT_PIXEL_HEIGHT]; WORKING_FRAME_COUNT] = __WORKING_COMPACT__;
+const COMPLETED_COMPACT: [[&str; COMPACT_PIXEL_HEIGHT]; COMPLETED_FRAME_COUNT] = __COMPLETED_COMPACT__;
+const WAITING_INPUT_COMPACT: [[&str; COMPACT_PIXEL_HEIGHT]; WAITING_INPUT_FRAME_COUNT] = __WAITING_COMPACT__;
+const ERROR_COMPACT: [[&str; COMPACT_PIXEL_HEIGHT]; WAITING_INPUT_FRAME_COUNT] =
+    WAITING_INPUT_COMPACT;
 
 pub const fn frame_count(state: PetState) -> usize {
     match state {
@@ -735,7 +844,7 @@ pub fn select_tier(cols: u16, rows: u16, force_compact: bool) -> SpriteTier {
     }
 
     if force_compact {
-        return if cols >= 40 && rows >= 12 {
+        return if cols >= 40 && rows >= 14 {
             SpriteTier::Compact
         } else {
             SpriteTier::Minimal
@@ -744,7 +853,7 @@ pub fn select_tier(cols: u16, rows: u16, force_compact: bool) -> SpriteTier {
 
     if cols >= 60 && rows >= 24 {
         SpriteTier::Standard
-    } else if cols >= 40 && rows >= 12 {
+    } else if cols >= 40 && rows >= 14 {
         SpriteTier::Compact
     } else {
         SpriteTier::Minimal
@@ -775,7 +884,22 @@ pub fn standard_grid(state: PetState, frame_index: usize) -> Option<TokenGrid> {
 }
 
 pub fn compact_grid(state: PetState, frame_index: usize) -> Option<TokenGrid> {
-    standard_grid(state, frame_index).map(|grid| downsample_to_compact(&grid))
+    if frame_index >= frame_count(state) {
+        return None;
+    }
+
+    let rows = match state {
+        PetState::Idle => &IDLE_COMPACT[frame_index],
+        PetState::Working => &WORKING_COMPACT[frame_index],
+        PetState::Completed => &COMPLETED_COMPACT[frame_index],
+        PetState::WaitingInput {
+            kind: AlertKind::Input,
+        } => &WAITING_INPUT_COMPACT[frame_index],
+        PetState::WaitingInput {
+            kind: AlertKind::Error,
+        } => &ERROR_COMPACT[frame_index],
+    };
+    Some(TokenGrid::from_rows(rows).expect("baked Ember compact grid must be valid"))
 }
 
 pub fn minimal_badge(state: PetState, frame_index: usize) -> Option<String> {
@@ -839,46 +963,13 @@ pub fn frames_for(state: PetState, tier: SpriteTier) -> Vec<EmberFrame> {
         .filter_map(|frame_index| frame(state, tier, frame_index))
         .collect()
 }
-
-fn downsample_to_compact(standard: &TokenGrid) -> TokenGrid {
-    let mut compact = TokenGrid::empty(COMPACT_PIXEL_WIDTH, COMPACT_PIXEL_HEIGHT);
-    for (cy, &(y_start, y_end)) in COMPACT_Y_BANDS.iter().enumerate() {
-        for (cx, &(x_start, x_end)) in COMPACT_X_BANDS.iter().enumerate() {
-            let mut best = PixelToken::Transparent;
-            let mut best_priority = 0;
-            for y in y_start..y_end {
-                for x in x_start..x_end {
-                    let token = standard.get(x, y);
-                    let priority = token_priority(token);
-                    if priority > best_priority {
-                        best = token;
-                        best_priority = priority;
-                    }
-                }
-            }
-            compact.set(cx, cy, best);
-        }
-    }
-    compact
-}
-
-const fn token_priority(token: PixelToken) -> u8 {
-    match token {
-        PixelToken::Transparent => 0,
-        PixelToken::Brown => 1,
-        PixelToken::OrangeShadow => 2,
-        PixelToken::Orange => 3,
-        PixelToken::CreamShadow => 4,
-        PixelToken::Cream => 5,
-        PixelToken::Golden => 6,
-        PixelToken::Red => 7,
-        PixelToken::Charcoal => 8,
-    }
-}
 '''
 
 
-def render_preview(grids: dict[str, list[np.ndarray]]) -> None:
+def render_preview(
+    standard_grids: dict[str, list[np.ndarray]],
+    compact_grids: dict[str, list[np.ndarray]],
+) -> None:
     if os.name == "nt":
         os.system("")
         os.system("chcp 65001 > nul")
@@ -893,12 +984,10 @@ def render_preview(grids: dict[str, list[np.ndarray]]) -> None:
         "waiting_input": "WAITING_INPUT (?; shared by AlertKind::Error)",
     }
 
-    for state in STATE_ORDER:
-        grid = grids[state][0]
-        print(f"\n=== {state_labels[state]} (Standard, baked frame 1) ===")
-        for cell_y in range(STANDARD_HEIGHT // 2):
+    def print_grid(grid: np.ndarray, width: int, height: int) -> None:
+        for cell_y in range(height // 2):
             line = ["  "]
-            for x in range(STANDARD_WIDTH):
+            for x in range(width):
                 top = int(grid[cell_y * 2, x])
                 bottom = int(grid[cell_y * 2 + 1, x])
                 if top == 0 and bottom == 0:
@@ -906,41 +995,83 @@ def render_preview(grids: dict[str, list[np.ndarray]]) -> None:
                 elif top == bottom:
                     red, green, blue = palette[top]
                     line.append(
-                        f"\x1b[0m\x1b[38;2;{red};{green};{blue}m█"
+                        f"\x1b[0m\x1b[38;2;{red};{green};{blue}m\u2588"
                     )
                 elif bottom == 0:
                     red, green, blue = palette[top]
                     line.append(
-                        f"\x1b[0m\x1b[38;2;{red};{green};{blue}m▀"
+                        f"\x1b[0m\x1b[38;2;{red};{green};{blue}m\u2580"
                     )
                 elif top == 0:
                     red, green, blue = palette[bottom]
                     line.append(
-                        f"\x1b[0m\x1b[38;2;{red};{green};{blue}m▄"
+                        f"\x1b[0m\x1b[38;2;{red};{green};{blue}m\u2584"
                     )
                 else:
                     tr, tg, tb = palette[top]
                     br, bg, bb = palette[bottom]
                     line.append(
-                        f"\x1b[38;2;{tr};{tg};{tb}m\x1b[48;2;{br};{bg};{bb}m▀"
+                        f"\x1b[38;2;{tr};{tg};{tb}m\x1b[48;2;{br};{bg};{bb}m\u2580"
                     )
             print("".join(line) + "\x1b[0m")
 
+    for state in STATE_ORDER:
+        for frame_index, grid in enumerate(standard_grids[state], start=1):
+            print(
+                f"\n=== {state_labels[state]} (Standard {STANDARD_WIDTH}x{STANDARD_HEIGHT} px "
+                f"-> {STANDARD_WIDTH}x{STANDARD_HEIGHT // 2} cells, frame {frame_index}/"
+                f"{len(standard_grids[state])}) ==="
+            )
+            print_grid(grid, STANDARD_WIDTH, STANDARD_HEIGHT)
+
+        for frame_index, grid in enumerate(compact_grids[state], start=1):
+            print(
+                f"\n=== {state_labels[state]} (Compact {COMPACT_WIDTH}x{COMPACT_HEIGHT} px "
+                f"-> {COMPACT_WIDTH}x{COMPACT_HEIGHT // 2} cells, frame {frame_index}/"
+                f"{len(compact_grids[state])}) ==="
+            )
+            print_grid(grid, COMPACT_WIDTH, COMPACT_HEIGHT)
+
 
 def write_frames_rs(
-    output_path: Path, grids: dict[str, list[np.ndarray]]
+    output_path: Path,
+    standard_grids: dict[str, list[np.ndarray]],
+    compact_grids: dict[str, list[np.ndarray]],
+    metadata: dict[str, object],
 ) -> None:
     palette_summary = ", ".join(
         f"{index}={char} #{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
         for index, (char, _, rgb) in enumerate(PALETTE)
     )
+    native_grid = metadata["native_grid"]
+    assert isinstance(native_grid, tuple)
     content = (
         RUST_TEMPLATE.replace("__PALETTE_SUMMARY__", palette_summary)
-        .replace("__IDLE__", format_grid_array(grids["idle"]))
-        .replace("__WORKING__", format_grid_array(grids["working"]))
-        .replace("__COMPLETED__", format_grid_array(grids["completed"]))
-        .replace("__WAITING__", format_grid_array(grids["waiting_input"]))
+        .replace("__NATIVE_GRID__", f"{native_grid[0]}x{native_grid[1]}")
+        .replace("__NATIVE_STRIDE__", str(metadata["native_stride"]))
+        .replace("__STANDARD__", f"{STANDARD_WIDTH}x{STANDARD_HEIGHT}")
+        .replace("__STANDARD_CELLS__", f"{STANDARD_WIDTH}x{STANDARD_HEIGHT // 2}")
+        .replace("__COMPACT__", f"{COMPACT_WIDTH}x{COMPACT_HEIGHT}")
+        .replace("__COMPACT_CELLS__", f"{COMPACT_WIDTH}x{COMPACT_HEIGHT // 2}")
+        .replace("__STANDARD_WIDTH__", str(STANDARD_WIDTH))
+        .replace("__STANDARD_HEIGHT__", str(STANDARD_HEIGHT))
+        .replace("__COMPACT_WIDTH__", str(COMPACT_WIDTH))
+        .replace("__COMPACT_HEIGHT__", str(COMPACT_HEIGHT))
+        .replace("__IDLE__", format_grid_array(standard_grids["idle"]))
+        .replace("__WORKING__", format_grid_array(standard_grids["working"]))
+        .replace("__COMPLETED__", format_grid_array(standard_grids["completed"]))
+        .replace("__WAITING__", format_grid_array(standard_grids["waiting_input"]))
+        .replace("__IDLE_COMPACT__", format_grid_array(compact_grids["idle"]))
+        .replace("__WORKING_COMPACT__", format_grid_array(compact_grids["working"]))
+        .replace(
+            "__COMPLETED_COMPACT__", format_grid_array(compact_grids["completed"])
+        )
+        .replace(
+            "__WAITING_COMPACT__", format_grid_array(compact_grids["waiting_input"])
+        )
     )
+    # Guard against macro-style placeholder collisions after replacement.
+    assert "__" not in content, "unresolved placeholder in generated frames.rs"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8", newline="\n")
 
@@ -964,7 +1095,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--preview",
         action="store_true",
-        help="Print an ANSI truecolor half-block preview of all 4 states",
+        help="Print ANSI truecolor half-block previews of every state and frame",
     )
     return parser.parse_args(argv)
 
@@ -972,12 +1103,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        grids, metadata = bake_all(args.assets_root)
+        standard_grids, compact_grids, metadata = bake_all(args.assets_root)
     except BakeError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
-    write_frames_rs(args.output, grids)
+    write_frames_rs(args.output, standard_grids, compact_grids, metadata)
 
     print("Baked Ember sprites successfully.")
     print(f"  Sources: {args.assets_root}")
@@ -985,9 +1116,16 @@ def main(argv: list[str] | None = None) -> int:
     assert isinstance(source_files, dict)
     for state in STATE_ORDER:
         names = source_files[state]
-        print(f"  {state}: {len(grids[state])} frames ({', '.join(names)})")
+        print(f"  {state}: {len(standard_grids[state])} frames ({', '.join(names)})")
     print(f"  Output: {args.output}")
     print(f"  Palette: {metadata['palette_count']} entries (index 0 = transparent)")
+    native_grid = metadata["native_grid"]
+    assert isinstance(native_grid, tuple)
+    print(
+        f"  Native art grid: {native_grid[0]}x{native_grid[1]} "
+        f"blocks at {metadata['native_stride']}px stride "
+        f"(union bbox {metadata['union_width']}x{metadata['union_height']} blocks)"
+    )
     print(
         "  Standard grid: "
         f"{STANDARD_WIDTH}x{STANDARD_HEIGHT} px -> "
@@ -998,19 +1136,20 @@ def main(argv: list[str] | None = None) -> int:
         f"{COMPACT_WIDTH}x{COMPACT_HEIGHT} px -> "
         f"{COMPACT_WIDTH}x{COMPACT_HEIGHT // 2} cells"
     )
-    print(f"  Shared scale: {metadata['scale']:.8f}")
+    print(f"  Shared Standard scale: {metadata['scale']:.8f}")
+    print(f"  Shared Compact scale:  {metadata['compact_scale']:.8f}")
     print(
-        f"  Cleanup: removed {metadata['removed_border_white']} border-white px and "
-        f"{metadata['removed_interior_white']} interior-gap white px; "
-        f"preserved {metadata['preserved_glints']} tiny glint components and warm cream."
+        f"  Cleanup: removed {metadata['removed_border_white']} border-white blocks and "
+        f"{metadata['removed_interior_white']} interior-gap white blocks; "
+        f"preserved {metadata['preserved_glints']} tiny glint blocks and warm cream."
     )
     print(
-        "  Alignment: one cross-state scale, shared bottom paw baseline, "
-        "working bounce preserved."
+        "  Alignment: one cross-state scale per tier, shared bottom paw baseline, "
+        "working 1-px bounce preserved."
     )
 
     if args.preview:
-        render_preview(grids)
+        render_preview(standard_grids, compact_grids)
     return 0
 
 

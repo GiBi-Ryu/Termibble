@@ -6,8 +6,8 @@ use termibble::agent_adapters::{
     AgentSelection, EmitTranslation, HookEnv, IgnoreReason, translate_emit_payload,
 };
 use termibble::cli::{
-    AgentArg, AlertArg, Command, EventArg, IpcMode, ParsedCli, ResolvedConfig, RunAgent, StateArg,
-    StdoutMode, WatchAgent, load_config_file,
+    AgentArg, AlertArg, Command, DockMode, EventArg, IpcMode, ParsedCli, ResolvedConfig, RunAgent,
+    StateArg, StdoutMode, WatchAgent, load_config_file,
 };
 use termibble::core_state::{AgentSource, AlertKind};
 use termibble::doctor::{DoctorEnvironment, render_human, render_json, run_doctor};
@@ -103,10 +103,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
         } => run_watch_command(agent, session, runtime_dir, &resolved),
         Command::Run {
             agent,
+            dock,
             session,
             runtime_dir,
             args,
-        } => run_codex_command(agent, session, runtime_dir, args, &resolved),
+        } => run_codex_command(agent, dock, session, runtime_dir, args, &resolved),
         Command::Doctor { runtime_dir, json } => run_doctor_command(runtime_dir, json, &resolved),
     }
 }
@@ -159,6 +160,7 @@ fn run_watch_command(
 
 fn run_codex_command(
     agent: RunAgent,
+    dock: DockMode,
     session: Option<String>,
     runtime_dir: Option<PathBuf>,
     args: Vec<String>,
@@ -173,9 +175,10 @@ fn run_codex_command(
     }
     let capabilities = detect_capabilities(resolved.color);
     let options = TuiRuntimeOptions {
-        mouse_capture: true,
+        mouse_capture: false,
         bracketed_paste: true,
         synchronized_output: capabilities.synchronized_output,
+        dock,
         ..TuiRuntimeOptions::default()
     };
     let config = session_config(session, runtime_dir, resolved, SessionAgent::Codex);

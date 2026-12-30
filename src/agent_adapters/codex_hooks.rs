@@ -38,9 +38,8 @@ pub fn translate(
         | "aftermodel" | "tooluse" | "toolcall" | "agentmessage" | "agentreasoning"
         | "responsedelta" | "streamchunk" | "heartbeat" | "activityheartbeat" | "turndelta"
         | "itemdelta" | "execapprovalbegin" | "itemstarted" | "itemcompleted"
-        | "execcommandbegin" | "execcommandend" | "applypatchbegin" | "applypatchend" => {
-            EventKind::ActivityHeartbeat
-        }
+        | "execcommandbegin" | "execcommandend" | "applypatchbegin" | "applypatchend"
+        | "premodelrequest" | "postmodelrequest" => EventKind::ActivityHeartbeat,
         "notification"
         | "permissionrequest"
         | "approvalrequest"
@@ -73,7 +72,7 @@ pub fn translate(
         | "execapprovaldenied"
         | "toolpermissiondenied" => EventKind::TaskFailed,
         "cancel" | "taskcancelled" | "taskcanceled" | "turncancelled" | "turncanceled"
-        | "abort" | "userinterrupt" | "interrupted" => EventKind::TaskCancelled,
+        | "abort" | "interrupt" | "userinterrupt" | "interrupted" => EventKind::TaskCancelled,
         "subagentstart"
         | "subagentstarted"
         | "collabagentspawnbegin"

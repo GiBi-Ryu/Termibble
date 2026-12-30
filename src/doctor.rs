@@ -398,7 +398,12 @@ fn verify_baked_sprites() -> Result<(), String> {
         for frame_index in 0..expected_count {
             let standard = standard_grid(state, frame_index)
                 .ok_or_else(|| format!("{state:?} missing standard frame {frame_index}"))?;
-            if (standard.width(), standard.height()) != (20, 10) {
+            if (standard.width(), standard.height())
+                != (
+                    crate::sprite_engine::frames::STANDARD_PIXEL_WIDTH,
+                    crate::sprite_engine::frames::STANDARD_PIXEL_HEIGHT,
+                )
+            {
                 return Err(format!(
                     "{state:?} standard frame {frame_index} is {}x{}",
                     standard.width(),
@@ -407,7 +412,12 @@ fn verify_baked_sprites() -> Result<(), String> {
             }
             let compact = compact_grid(state, frame_index)
                 .ok_or_else(|| format!("{state:?} missing compact frame {frame_index}"))?;
-            if (compact.width(), compact.height()) != (12, 6) {
+            if (compact.width(), compact.height())
+                != (
+                    crate::sprite_engine::frames::COMPACT_PIXEL_WIDTH,
+                    crate::sprite_engine::frames::COMPACT_PIXEL_HEIGHT,
+                )
+            {
                 return Err(format!(
                     "{state:?} compact frame {frame_index} is {}x{}",
                     compact.width(),

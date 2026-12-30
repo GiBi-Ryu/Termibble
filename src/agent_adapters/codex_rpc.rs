@@ -315,21 +315,8 @@ impl RpcTranslation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodexRpcUiEvent {
-    TranscriptDelta {
-        stream: String,
-        text: String,
-    },
-    TranscriptLine(String),
-    ApprovalRequest {
-        request_id: Value,
-        method: String,
-        summary: String,
-    },
     SessionIdChanged(String),
-    ChildExited {
-        code: Option<i32>,
-        success: bool,
-    },
+    ChildExited { code: Option<i32>, success: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -726,148 +713,6 @@ fn extract_rpc_session_id(value: &Value) -> Option<String> {
     walk(value, 4)
 }
 
-fn collect_rpc_ui_events(message: &JsonRpcMessage) -> Vec<CodexRpcUiEvent> {
-    let mut events = Vec::new();
-    match message {
-        JsonRpcMessage::Request { id, method, params } => {
-            if is_approval_or_input_method(&canonical_method(method)) {
-                events.push(CodexRpcUiEvent::ApprovalRequest {
-                    request_id: id.clone(),
-                    method: method.clone(),
-                    summary: approval_summary(params.as_ref(), method),
-                });
-            }
-        }
-        JsonRpcMessage::Notification { method, params } => {
-            if let Some((stream, text)) = extract_transcript_delta(method, params.as_ref()) {
-                events.push(CodexRpcUiEvent::TranscriptDelta { stream, text });
-            }
-        }
-        JsonRpcMessage::Response { error, .. } => {
-            if let Some(error) = error {
-                events.push(CodexRpcUiEvent::TranscriptLine(format!(
-                    "[error] {}",
-                    sanitize_ui_text(&error.message, 200)
-                )));
-            }
-        }
-    }
-    events
-}
-
-fn approval_summary(params: Option<&Value>, method: &str) -> String {
-    const SUMMARY_KEYS: [&str; 7] = [
-        "reason",
-        "message",
-        "command",
-        "prompt",
-        "description",
-        "title",
-        "question",
-    ];
-    let found = params.and_then(|value| {
-        find_first_string(value, &SUMMARY_KEYS).or_else(|| {
-            value
-                .get("item")
-                .and_then(|item| find_first_string(item, &SUMMARY_KEYS))
-        })
-    });
-    match found {
-        Some(text) => sanitize_ui_text(&text, 200),
-        None => sanitize_ui_text(method, 200),
-    }
-}
-
-fn extract_transcript_delta(method: &str, params: Option<&Value>) -> Option<(String, String)> {
-    let canonical = canonical_method(method);
-    let content_bearing = [
-        "delta",
-        "chunk",
-        "output",
-        "diff",
-        "message",
-        "reasoning",
-        "response",
-        "itemstarted",
-        "itemcompleted",
-        "toolcall",
-        "commandexecution",
-        "filechange",
-        "exec",
-    ]
-    .iter()
-    .any(|needle| canonical.contains(needle));
-    if !content_bearing {
-        return None;
-    }
-    const TEXT_KEYS: [&str; 9] = [
-        "delta", "text", "output", "diff", "content", "message", "command", "prompt", "title",
-    ];
-    let params = params?;
-    let text = find_first_string(params, &TEXT_KEYS).or_else(|| {
-        params
-            .get("item")
-            .and_then(|item| find_first_string(item, &TEXT_KEYS))
-    })?;
-    if text.trim().is_empty() {
-        return None;
-    }
-    let stream = if canonical.contains("command") || canonical.contains("exec") {
-        "command"
-    } else if canonical.contains("diff") || canonical.contains("patch") {
-        "diff"
-    } else if canonical.contains("tool") {
-        "tool"
-    } else if canonical.contains("reasoning") {
-        "reasoning"
-    } else if canonical.contains("agentmessage") || canonical.contains("message") {
-        "assistant"
-    } else {
-        "codex"
-    };
-    Some((stream.to_owned(), sanitize_ui_text(&text, 4096)))
-}
-
-fn find_first_string(value: &Value, keys: &[&str]) -> Option<String> {
-    let Value::Object(map) = value else {
-        return None;
-    };
-    for key in keys {
-        if let Some(text) = map.get(*key).and_then(Value::as_str)
-            && !text.is_empty()
-        {
-            return Some(text.to_owned());
-        }
-    }
-    None
-}
-
-fn sanitize_ui_text(text: &str, max_chars: usize) -> String {
-    let mut output = String::new();
-    let mut count = 0_usize;
-    for character in text.chars() {
-        if count >= max_chars {
-            break;
-        }
-        match character {
-            '\n' => {
-                output.push('\n');
-                count += 1;
-            }
-            '\t' => {
-                output.push(' ');
-                count += 1;
-            }
-            character if character.is_control() => {}
-            character => {
-                output.push(character);
-                count += 1;
-            }
-        }
-    }
-    output
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CodexRpcStats {
     pub events_emitted: u64,
@@ -1005,12 +850,6 @@ pub struct CodexRpcProcess {
 }
 
 impl CodexRpcProcess {
-    pub fn spawn_default() -> Result<Self, IpcError> {
-        let mut command = Command::new("codex");
-        command.arg("app-server");
-        Self::spawn(command)
-    }
-
     pub fn spawn(mut command: Command) -> Result<Self, IpcError> {
         command
             .stdin(Stdio::piped())
@@ -1329,9 +1168,6 @@ fn process_stdout<R: BufRead>(
             }
             Ok(LineRead::Line(line)) => match JsonRpcMessage::decode_line(&line) {
                 Ok(message) => {
-                    for ui_event in collect_rpc_ui_events(&message) {
-                        let _ = ui_sender.try_send(ui_event);
-                    }
                     let (translation, session_change) = match translator.lock() {
                         Ok(mut translator) => {
                             let previous = translator.session_id().to_owned();
@@ -1493,48 +1329,5 @@ mod tests {
             CodexRpcUiEvent::SessionIdChanged("thread-1".to_owned())
         );
         assert!(ui_receiver.try_recv().is_err());
-    }
-
-    #[test]
-    fn rpc_ui_event_extraction_covers_approvals_transcript_and_errors() {
-        let approval = JsonRpcMessage::decode_line(
-            br#"{"jsonrpc":"2.0","id":99,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","command":"echo SECRET"}}"#,
-        )
-        .expect("decode approval request");
-        let events = collect_rpc_ui_events(&approval);
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            CodexRpcUiEvent::ApprovalRequest {
-                request_id,
-                method,
-                summary,
-            } => {
-                assert_eq!(request_id, &json!(99));
-                assert_eq!(method, "item/commandExecution/requestApproval");
-                assert!(summary.contains("echo SECRET"));
-            }
-            other => panic!("unexpected approval event: {other:?}"),
-        }
-
-        let delta = JsonRpcMessage::decode_line(
-            br#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","delta":"hello"}}"#,
-        )
-        .expect("decode delta");
-        assert_eq!(
-            collect_rpc_ui_events(&delta),
-            vec![CodexRpcUiEvent::TranscriptDelta {
-                stream: "assistant".to_owned(),
-                text: "hello".to_owned(),
-            }]
-        );
-
-        let error = JsonRpcMessage::decode_line(
-            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"boom"}}"#,
-        )
-        .expect("decode error response");
-        assert_eq!(
-            collect_rpc_ui_events(&error),
-            vec![CodexRpcUiEvent::TranscriptLine("[error] boom".to_owned())]
-        );
     }
 }
