@@ -465,7 +465,7 @@ fn codex_rpc_fixture_replay_matches_expected_events_and_states() {
         PetState::Working,
         PetState::Idle,
         PetState::Idle,
-        PetState::Idle,
+        PetState::Working,
         PetState::Working,
         PetState::WaitingInput {
             kind: AlertKind::Error,
@@ -539,6 +539,374 @@ fn codex_rpc_fixture_replay_matches_expected_events_and_states() {
     }
     assert_eq!(bridge.state(), PetState::Idle);
     assert_no_sensitive_leak(&events, &SECRETS);
+}
+
+#[test]
+fn real_codex_hook_schema_covers_pascal_and_snake_case_and_wakes_idle() {
+    let env = HookEnv::default();
+    let clock = MockClock::new(1_000);
+    let mut bridge = IpcStateBridge::with_completion_duration_ms(150_000);
+
+    // PreToolUse alone (no prior UserPromptSubmit) must wake Ember from IDLE.
+    let pre_tool = translate_hook_payload(
+        AgentSource::Codex,
+        br#"{"hook_event_name":"PreToolUse","session_id":"codex-hooks-1","seq":1,"tool_name":"shell","tool_input":{"command":"echo ok"}}"#,
+        0,
+        &env,
+    )
+    .expect("PreToolUse translates");
+    let HookTranslation::Event(event) = pre_tool else {
+        panic!("PreToolUse must not be ignored");
+    };
+    assert_eq!(event.event, EventKind::ActivityHeartbeat);
+    assert_eq!(bridge.apply_event(&event, &clock), ApplyOutcome::Applied);
+    assert_eq!(bridge.state(), PetState::Working);
+
+    // snake_case PreToolUse also maps to activity and keeps WORKING.
+    let snake_pre_tool = translate_hook_payload(
+        AgentSource::Codex,
+        br#"{"hook_event_name":"pre_tool_use","session_id":"codex-hooks-1","seq":2,"tool_name":"shell"}"#,
+        0,
+        &env,
+    )
+    .expect("snake_case pre_tool_use translates");
+    let HookTranslation::Event(event) = snake_pre_tool else {
+        panic!("pre_tool_use must not be ignored");
+    };
+    assert_eq!(event.event, EventKind::ActivityHeartbeat);
+    assert!(bridge.apply_event(&event, &clock) == ApplyOutcome::Applied);
+    assert_eq!(bridge.state(), PetState::Working);
+
+    // UserPromptSubmit / user_prompt_submit -> TaskStarted.
+    for (seq, payload) in [
+        (
+            3_u64,
+            br#"{"hook_event_name":"UserPromptSubmit","session_id":"codex-hooks-1","seq":3,"prompt":"do not log me"}"#.as_slice(),
+        ),
+        (
+            4,
+            br#"{"hook_event_name":"user_prompt_submit","session_id":"codex-hooks-1","seq":4,"prompt":"do not log me"}"#.as_slice(),
+        ),
+    ] {
+        let translation =
+            translate_hook_payload(AgentSource::Codex, payload, 0, &env).expect("prompt translates");
+        let HookTranslation::Event(event) = translation else {
+            panic!("prompt hook must not be ignored");
+        };
+        assert_eq!(event.seq, seq);
+        assert_eq!(event.event, EventKind::TaskStarted);
+        let _ = bridge.apply_event(&event, &clock);
+        assert_eq!(bridge.state(), PetState::Working);
+    }
+
+    // PermissionRequest / permission_request -> AttentionNeeded(Input).
+    for (permission_seq, heartbeat_seq, payload) in [
+        (
+            5_u64,
+            6_u64,
+            br#"{"hook_event_name":"PermissionRequest","session_id":"codex-hooks-1","seq":5,"tool_name":"shell"}"#.as_slice(),
+        ),
+        (
+            7,
+            8,
+            br#"{"hook_event_name":"permission_request","session_id":"codex-hooks-1","seq":7,"tool_name":"shell"}"#.as_slice(),
+        ),
+    ] {
+        let translation = translate_hook_payload(AgentSource::Codex, payload, 0, &env)
+            .expect("permission request translates");
+        let HookTranslation::Event(event) = translation else {
+            panic!("permission request must not be ignored");
+        };
+        assert_eq!(event.seq, permission_seq);
+        assert_eq!(event.event, EventKind::AttentionNeeded);
+        assert_eq!(event.alert_kind, Some(AlertKind::Input));
+        assert_eq!(bridge.apply_event(&event, &clock), ApplyOutcome::Applied);
+        assert_eq!(
+            bridge.state(),
+            PetState::WaitingInput {
+                kind: AlertKind::Input
+            }
+        );
+        // PreModelRequest heartbeat wakes WAITING_INPUT back to WORKING.
+        let heartbeat = translate_hook_payload(
+            AgentSource::Codex,
+            format!(
+                r#"{{"hook_event_name":"PreModelRequest","session_id":"codex-hooks-1","seq":{}}}"#,
+                heartbeat_seq
+            )
+            .as_bytes(),
+            0,
+            &env,
+        )
+        .expect("PreModelRequest translates");
+        let HookTranslation::Event(event) = heartbeat else {
+            panic!("PreModelRequest must not be ignored");
+        };
+        assert_eq!(event.event, EventKind::ActivityHeartbeat);
+        let _ = bridge.apply_event(&event, &clock);
+        assert_eq!(bridge.state(), PetState::Working);
+    }
+
+    // Stop / stop -> TaskCompleted (celebration loop).
+    for (seq, heartbeat_seq, payload) in [
+        (
+            9_u64,
+            Some(10_u64),
+            br#"{"hook_event_name":"Stop","session_id":"codex-hooks-1","seq":9}"#.as_slice(),
+        ),
+        (
+            11,
+            None,
+            br#"{"hook_event_name":"stop","session_id":"codex-hooks-1","seq":11}"#.as_slice(),
+        ),
+    ] {
+        let translation =
+            translate_hook_payload(AgentSource::Codex, payload, 0, &env).expect("stop translates");
+        let HookTranslation::Event(event) = translation else {
+            panic!("stop hook must not be ignored");
+        };
+        assert_eq!(event.seq, seq);
+        assert_eq!(event.event, EventKind::TaskCompleted);
+        // The state machine ignores duplicate Stop while already COMPLETED.
+        let _ = bridge.apply_event(&event, &clock);
+        assert_eq!(bridge.state(), PetState::Completed);
+        if let Some(heartbeat_seq) = heartbeat_seq {
+            // Wake COMPLETED back to WORKING with PostModelRequest activity.
+            let heartbeat = translate_hook_payload(
+                AgentSource::Codex,
+                format!(
+                    r#"{{"hook_event_name":"PostModelRequest","session_id":"codex-hooks-1","seq":{heartbeat_seq}}}"#
+                )
+                .as_bytes(),
+                0,
+                &env,
+            )
+            .expect("PostModelRequest translates");
+            let HookTranslation::Event(event) = heartbeat else {
+                panic!("PostModelRequest must not be ignored");
+            };
+            let _ = bridge.apply_event(&event, &clock);
+            assert_eq!(bridge.state(), PetState::Working);
+        }
+    }
+
+    // Interrupt -> TaskCancelled -> IDLE.
+    let interrupt = translate_hook_payload(
+        AgentSource::Codex,
+        br#"{"hook_event_name":"interrupt","session_id":"codex-hooks-1","seq":12}"#,
+        0,
+        &env,
+    )
+    .expect("interrupt translates");
+    let HookTranslation::Event(event) = interrupt else {
+        panic!("interrupt must not be ignored");
+    };
+    assert_eq!(event.event, EventKind::TaskCancelled);
+    let _ = bridge.apply_event(&event, &clock);
+    assert_eq!(bridge.state(), PetState::Idle);
+}
+
+#[test]
+fn codex_activity_events_wake_every_sleeping_state_across_name_styles() {
+    let env = HookEnv::default();
+    let clock = MockClock::new(1_000);
+    let cases = [
+        (
+            "hook_event_name",
+            "UserPromptSubmit",
+            EventKind::TaskStarted,
+        ),
+        (
+            "hook_event_name",
+            "pre-tool-use",
+            EventKind::ActivityHeartbeat,
+        ),
+        ("event", "post_tool_use", EventKind::ActivityHeartbeat),
+        (
+            "hook_event_name",
+            "preModelRequest",
+            EventKind::ActivityHeartbeat,
+        ),
+        ("type", "post-model-request", EventKind::ActivityHeartbeat),
+        (
+            "hook_event_name",
+            "subagent-start",
+            EventKind::SubagentStarted,
+        ),
+        (
+            "hook_event_name",
+            "subagent_stop",
+            EventKind::SubagentStopped,
+        ),
+    ];
+    let sleeping_states = [
+        PetState::Idle,
+        PetState::Completed,
+        PetState::WaitingInput {
+            kind: AlertKind::Input,
+        },
+    ];
+
+    for (key, name, expected_kind) in cases {
+        for initial in sleeping_states {
+            let mut bridge = IpcStateBridge::with_completion_duration_ms(150_000);
+            match initial {
+                PetState::Idle => {}
+                PetState::Completed => {
+                    let completed = NormalizedEvent::new(
+                        "seed",
+                        1,
+                        AgentSource::Codex,
+                        EventKind::TaskCompleted,
+                    );
+                    bridge.apply_event(&completed, &clock);
+                }
+                PetState::WaitingInput { kind } => {
+                    let waiting = NormalizedEvent::new(
+                        "seed",
+                        1,
+                        AgentSource::Codex,
+                        EventKind::AttentionNeeded,
+                    )
+                    .with_alert_kind(kind);
+                    bridge.apply_event(&waiting, &clock);
+                }
+                PetState::Working => unreachable!(),
+            }
+            assert_eq!(bridge.state(), initial);
+
+            let payload = json!({
+                (key): name,
+                "session_id": "wake-session",
+                "seq": 1,
+            });
+            let bytes = serde_json::to_vec(&payload).expect("serialize event");
+            let HookTranslation::Event(event) =
+                translate_hook_payload(AgentSource::Codex, &bytes, 0, &env)
+                    .expect("hook event translates")
+            else {
+                panic!("{name} must not be ignored");
+            };
+            assert_eq!(event.event, expected_kind, "{name}");
+            assert_eq!(bridge.apply_event(&event, &clock), ApplyOutcome::Applied);
+            assert_eq!(
+                bridge.state(),
+                PetState::Working,
+                "{name} must wake {initial:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_nonfatal_tool_errors_and_explicit_denials_classify_safely() {
+    let env = HookEnv::default();
+    let clock = MockClock::new(1_000);
+    let mut bridge = IpcStateBridge::with_completion_duration_ms(150_000);
+
+    // A failed/retried tool is still live work, not a fatal error spike.
+    for (seq, payload) in [
+        (
+            1_u64,
+            json!({
+                "hook_event_name": "PostToolUseFailure",
+                "session_id": "classify",
+                "seq": 1,
+                "error": "transient SECRET_TOOL_FAILURE"
+            }),
+        ),
+        (
+            2,
+            json!({
+                "type": "post-tool-use-failed",
+                "thread_id": "classify",
+                "seq": 2,
+                "error": "transient retry"
+            }),
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&payload).expect("serialize tool failure");
+        if seq == 1 {
+            let auto = translate_emit_payload(&bytes, AgentSelection::Auto, 0, &env)
+                .expect("auto-detects Codex tool failure");
+            assert!(matches!(
+                auto,
+                EmitTranslation::Event(event) if event.agent == AgentSource::Codex
+            ));
+        }
+        let HookTranslation::Event(event) =
+            translate_hook_payload(AgentSource::Codex, &bytes, 0, &env)
+                .expect("tool failure translates")
+        else {
+            panic!("tool failure seq {seq} must not be ignored");
+        };
+        assert_eq!(event.event, EventKind::ActivityHeartbeat);
+        assert_eq!(event.alert_kind, None);
+        bridge.apply_event(&event, &clock);
+        assert_eq!(bridge.state(), PetState::Working);
+    }
+
+    // Camel/kebab permission requests ask for input; a resolved denial fails.
+    let request = json!({
+        "hook_event_name": "permissionRequest",
+        "session_id": "classify",
+        "seq": 3
+    });
+    let HookTranslation::Event(event) = translate_hook_payload(
+        AgentSource::Codex,
+        &serde_json::to_vec(&request).expect("serialize permission"),
+        0,
+        &env,
+    )
+    .expect("permission request translates") else {
+        panic!("permission request must not be ignored");
+    };
+    assert_eq!(event.event, EventKind::AttentionNeeded);
+    assert_eq!(event.alert_kind, Some(AlertKind::Input));
+    bridge.apply_event(&event, &clock);
+    assert_eq!(
+        bridge.state(),
+        PetState::WaitingInput {
+            kind: AlertKind::Input
+        }
+    );
+
+    for (seq, payload) in [
+        (
+            4_u64,
+            json!({
+                "hook_event_name": "approval-resolved",
+                "session_id": "classify",
+                "seq": 4,
+                "decision": "denied",
+                "reason": "SECRET_DENIAL_REASON"
+            }),
+        ),
+        (
+            5,
+            json!({
+                "event_name": "permissionDenied",
+                "session_id": "classify",
+                "seq": 5
+            }),
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&payload).expect("serialize denial");
+        let HookTranslation::Event(event) =
+            translate_hook_payload(AgentSource::Codex, &bytes, 0, &env).expect("denial translates")
+        else {
+            panic!("denial seq {seq} must not be ignored");
+        };
+        assert_eq!(event.event, EventKind::TaskFailed);
+        assert_eq!(event.alert_kind, Some(AlertKind::Error));
+        bridge.apply_event(&event, &clock);
+        assert_eq!(
+            bridge.state(),
+            PetState::WaitingInput {
+                kind: AlertKind::Error
+            }
+        );
+    }
 }
 
 #[test]

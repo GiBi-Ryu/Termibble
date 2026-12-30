@@ -1,14 +1,18 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::tui_shell::TuiError;
 
@@ -16,10 +20,22 @@ pub const BRACKETED_PASTE_BEGIN: &[u8] = b"\x1b[200~";
 pub const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 pub const DEFAULT_CODEX_PROGRAM: &str = "codex";
 pub const DEFAULT_WINDOWS_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+/// Bounded, in-memory VT100 scrollback kept by the PTY renderer.
+pub const DEFAULT_VT_SCROLLBACK_LINES: usize = 5_000;
+/// Lines moved per mouse-wheel notch when scrolling local scrollback.
+pub const MOUSE_WHEEL_SCROLL_LINES: usize = 3;
+const MAX_INPUT_TRACE_BYTES: usize = 8_192;
 
 #[derive(Debug, Default)]
 pub struct PtyCallbacks {
     responses: Vec<u8>,
+    focus_reporting: bool,
+}
+
+impl PtyCallbacks {
+    pub const fn focus_reporting(&self) -> bool {
+        self.focus_reporting
+    }
 }
 
 impl vt100::Callbacks for PtyCallbacks {
@@ -63,6 +79,13 @@ impl vt100::Callbacks for PtyCallbacks {
                 let reply = format!("\x1b[8;{};{}t", rows.get(), cols.get());
                 self.responses.extend_from_slice(reply.as_bytes());
             }
+            // Focus reporting (DECSET/DECRST ?1004).
+            'h' if intermediate == Some(b'?') && first_param == 1004 => {
+                self.focus_reporting = true;
+            }
+            'l' if intermediate == Some(b'?') && first_param == 1004 => {
+                self.focus_reporting = false;
+            }
             _ => {}
         }
     }
@@ -76,6 +99,7 @@ pub struct PtySession {
     reader_rx: Receiver<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     exit_status: Option<portable_pty::ExitStatus>,
+    input_trace: VecDeque<u8>,
     cols: u16,
     rows: u16,
 }
@@ -138,12 +162,13 @@ impl PtySession {
             parser: vt100::Parser::new_with_callbacks(
                 NonZeroU16::new(rows).expect("rows clamped above zero"),
                 NonZeroU16::new(cols).expect("cols clamped above zero"),
-                0,
+                DEFAULT_VT_SCROLLBACK_LINES,
                 PtyCallbacks::default(),
             ),
             reader_rx: receiver,
             child,
             exit_status: None,
+            input_trace: VecDeque::new(),
             cols,
             rows,
         })
@@ -176,6 +201,43 @@ impl PtySession {
 
     pub fn screen(&self) -> &vt100::Screen {
         self.parser.screen()
+    }
+
+    pub fn screen_mut(&mut self) -> &mut vt100::Screen {
+        self.parser.screen_mut()
+    }
+
+    pub fn focus_reporting(&self) -> bool {
+        self.parser.callbacks().focus_reporting()
+    }
+
+    pub fn scrollback(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.parser.screen().scrollback_len()
+    }
+
+    pub fn set_scrollback(&mut self, rows: usize) {
+        self.parser.screen_mut().set_scrollback(rows);
+    }
+
+    /// Move the local VT100 scrollback offset by `delta` lines, clamping to
+    /// the available history. Returns true when the offset changed.
+    pub fn scroll_by(&mut self, delta: isize) -> bool {
+        let current = self.parser.screen().scrollback();
+        let len = self.parser.screen().scrollback_len();
+        let next = if delta >= 0 {
+            current.saturating_add(delta as usize).min(len)
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        if next == current {
+            return false;
+        }
+        self.parser.screen_mut().set_scrollback(next);
+        true
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -212,7 +274,22 @@ impl PtySession {
             return Ok(());
         };
         writer.write_all(bytes)?;
-        writer.flush()
+        writer.flush()?;
+        self.record_input(bytes);
+        Ok(())
+    }
+
+    fn record_input(&mut self, bytes: &[u8]) {
+        self.input_trace.extend(bytes.iter().copied());
+        while self.input_trace.len() > MAX_INPUT_TRACE_BYTES {
+            self.input_trace.pop_front();
+        }
+    }
+
+    /// Bounded trace of user input written to the PTY (keyboard, paste, mouse).
+    /// Primarily used by deterministic integration tests.
+    pub fn take_input_trace(&mut self) -> Vec<u8> {
+        self.input_trace.drain(..).collect()
     }
 
     pub fn try_wait(&mut self) -> Option<portable_pty::ExitStatus> {
@@ -303,7 +380,7 @@ pub fn render_vt_screen(screen: &vt100::Screen, area: Rect, buffer: &mut Buffer)
 }
 
 pub fn cursor_position_in(screen: &vt100::Screen, area: Rect) -> Option<(u16, u16)> {
-    if screen.hide_cursor() || area.width == 0 || area.height == 0 {
+    if screen.hide_cursor() || screen.scrollback() > 0 || area.width == 0 || area.height == 0 {
         return None;
     }
     let (row, col) = screen.cursor_position();
@@ -402,7 +479,7 @@ pub fn encode_key_event(key: &KeyEvent) -> Option<Vec<u8>> {
             if alt {
                 bytes.push(0x1b);
             }
-            bytes.push(0x7f);
+            bytes.push(if ctrl { 0x08 } else { 0x7f });
             Some(bytes)
         }
         KeyCode::Esc => Some(if alt {
@@ -427,12 +504,117 @@ pub fn encode_key_event(key: &KeyEvent) -> Option<Vec<u8>> {
 }
 
 pub fn encode_paste(text: &str) -> Vec<u8> {
+    encode_paste_for(text, true)
+}
+
+/// Encode pasted text, wrapping it in bracketed-paste markers only when the
+/// child application has enabled bracketed paste mode (`CSI ? 2004 h`).
+pub fn encode_paste_for(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
     let mut bytes =
         Vec::with_capacity(BRACKETED_PASTE_BEGIN.len() + text.len() + BRACKETED_PASTE_END.len());
     bytes.extend_from_slice(BRACKETED_PASTE_BEGIN);
     bytes.extend_from_slice(text.as_bytes());
     bytes.extend_from_slice(BRACKETED_PASTE_END);
     bytes
+}
+
+/// Encode a mouse event for the PTY child using its requested protocol mode
+/// and encoding. Coordinates in `mouse` are terminal-relative; `pty_origin`
+/// is the top-left cell of `pty_rect` within the outer terminal.
+pub fn encode_mouse_event(
+    mouse: &MouseEvent,
+    mode: MouseProtocolMode,
+    encoding: MouseProtocolEncoding,
+    pty_origin: (u16, u16),
+) -> Option<Vec<u8>> {
+    if mode == MouseProtocolMode::None {
+        return None;
+    }
+    if mouse.column < pty_origin.0 || mouse.row < pty_origin.1 {
+        return None;
+    }
+    let col = mouse.column - pty_origin.0 + 1;
+    let row = mouse.row - pty_origin.1 + 1;
+
+    let (button_code, release) = match mouse.kind {
+        MouseEventKind::Down(button) => (button_number(button), false),
+        MouseEventKind::Up(button) => (button_number(button), true),
+        MouseEventKind::Drag(button) => (32 + button_number(button), false),
+        MouseEventKind::Moved => {
+            if mode != MouseProtocolMode::AnyMotion {
+                return None;
+            }
+            (35, false)
+        }
+        MouseEventKind::ScrollUp => (64, false),
+        MouseEventKind::ScrollDown => (65, false),
+        MouseEventKind::ScrollLeft => (66, false),
+        MouseEventKind::ScrollRight => (67, false),
+    };
+
+    let modifier_bits = mouse_modifier_bits(mouse.modifiers);
+    let code = button_code + modifier_bits;
+
+    match encoding {
+        MouseProtocolEncoding::Sgr => {
+            let final_char = if release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{code};{col};{row}{final_char}").into_bytes())
+        }
+        MouseProtocolEncoding::Default | MouseProtocolEncoding::Utf8 => {
+            let legacy_code = if release { 3 + modifier_bits } else { code };
+            let mut bytes = vec![0x1b, b'[', b'M'];
+            let code_point = u32::from(32 + legacy_code);
+            match encoding {
+                MouseProtocolEncoding::Default => {
+                    bytes.push(u8::try_from(code_point).unwrap_or(u8::MAX));
+                    bytes.push(
+                        u8::try_from(u32::from(32_u16.saturating_add(col))).unwrap_or(u8::MAX),
+                    );
+                    bytes.push(
+                        u8::try_from(u32::from(32_u16.saturating_add(row))).unwrap_or(u8::MAX),
+                    );
+                }
+                MouseProtocolEncoding::Utf8 => {
+                    for value in [
+                        code_point,
+                        u32::from(32_u16.saturating_add(col)),
+                        u32::from(32_u16.saturating_add(row)),
+                    ] {
+                        let character = char::from_u32(value).unwrap_or('\u{fffd}');
+                        let mut encoded = [0_u8; 4];
+                        bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+                    }
+                }
+                MouseProtocolEncoding::Sgr => unreachable!(),
+            }
+            Some(bytes)
+        }
+    }
+}
+
+fn button_number(button: MouseButton) -> u16 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn mouse_modifier_bits(modifiers: KeyModifiers) -> u16 {
+    let mut bits = 0_u16;
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        bits += 4;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        bits += 8;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        bits += 16;
+    }
+    bits
 }
 
 /// Emergency detach hotkey that never collides with normal Codex shortcuts.
@@ -660,4 +842,188 @@ pub fn command_builder_for_resolved(resolved: &Path, extra_args: &[String]) -> C
         builder.arg(argument);
     }
     builder
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn encode_mouse_event_matches_sgr_and_legacy_protocols() {
+        let origin = (3, 16);
+        let down = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            7,
+            18,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &down,
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                origin
+            ),
+            Some(b"\x1b[<0;5;3M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    7,
+                    18,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                MouseProtocolMode::Press,
+                MouseProtocolEncoding::Sgr,
+                origin
+            ),
+            Some(b"\x1b[<20;5;3m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &mouse(
+                    MouseEventKind::Drag(MouseButton::Right),
+                    7,
+                    18,
+                    KeyModifiers::ALT
+                ),
+                MouseProtocolMode::ButtonMotion,
+                MouseProtocolEncoding::Sgr,
+                origin
+            ),
+            Some(b"\x1b[<42;5;3M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &mouse(MouseEventKind::ScrollDown, 7, 18, KeyModifiers::NONE),
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                origin
+            ),
+            Some(b"\x1b[<65;5;3M".to_vec())
+        );
+
+        // Moved requires AnyMotion.
+        let moved = mouse(MouseEventKind::Moved, 7, 18, KeyModifiers::NONE);
+        assert_eq!(
+            encode_mouse_event(
+                &moved,
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                origin
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &moved,
+                MouseProtocolMode::AnyMotion,
+                MouseProtocolEncoding::Sgr,
+                origin
+            ),
+            Some(b"\x1b[<35;5;3M".to_vec())
+        );
+
+        assert_eq!(
+            encode_mouse_event(
+                &down,
+                MouseProtocolMode::None,
+                MouseProtocolEncoding::Sgr,
+                origin
+            ),
+            None
+        );
+
+        // Legacy X10/default coordinates are 1-based + 32.
+        let default_down = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            5,
+            3,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &default_down,
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default,
+                (0, 0)
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 38, 36])
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    5,
+                    3,
+                    KeyModifiers::NONE
+                ),
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default,
+                (0, 0)
+            ),
+            Some(vec![0x1b, b'[', b'M', 35, 38, 36])
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &mouse(MouseEventKind::ScrollUp, 5, 3, KeyModifiers::NONE),
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default,
+                (0, 0)
+            ),
+            Some(vec![0x1b, b'[', b'M', 32 + 64, 38, 36])
+        );
+
+        // UTF-8 encoding emits multi-byte code points for coordinates > 95.
+        let wide = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            200,
+            1,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            encode_mouse_event(
+                &wide,
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Utf8,
+                (0, 0)
+            ),
+            Some([0x1b, b'[', b'M', 32, 0xC3, 0xA9, 34].to_vec())
+        );
+    }
+
+    #[test]
+    fn paste_encoding_is_gated_by_bracketed_paste_mode() {
+        assert_eq!(encode_paste_for("hello", false), b"hello".to_vec());
+        assert_eq!(
+            encode_paste_for("hello", true),
+            b"\x1b[200~hello\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn callbacks_preserve_conpty_queries_and_track_focus_reporting() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(10).unwrap(),
+            DEFAULT_VT_SCROLLBACK_LINES,
+            PtyCallbacks::default(),
+        );
+        parser.process(b"\x1b[6n\x1b[c\x1b[>c\x1b[?1004h");
+        let responses = std::mem::take(&mut parser.callbacks_mut().responses);
+        assert_eq!(responses, b"\x1b[1;1R\x1b[?62;1;6c\x1b[>0;10;1c".to_vec());
+        assert!(parser.callbacks().focus_reporting());
+        parser.process(b"\x1b[?1004l");
+        assert!(!parser.callbacks().focus_reporting());
+    }
 }

@@ -37,6 +37,10 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = ColorMode::Auto)]
     pub color: ColorMode,
 
+    /// Graphics renderer protocol for Ember.
+    #[arg(long, global = true, value_enum, default_value_t = RendererMode::Auto)]
+    pub renderer: RendererMode,
+
     /// Force the compact 28x22-pixel (28x11-cell) mascot tier.
     #[arg(long, global = true)]
     pub compact: bool,
@@ -86,6 +90,9 @@ pub enum Command {
     Watch {
         #[arg(long, value_enum, default_value_t = WatchAgent::Any)]
         agent: WatchAgent,
+        /// Cycle Idle -> Working -> WaitingInput -> Error -> Completed -> Idle every 3 seconds.
+        #[arg(long, alias = "cycle-states")]
+        demo: bool,
         /// Claim a specific Termibble runtime session id.
         #[arg(long, value_name = "SESSION_ID")]
         session: Option<String>,
@@ -299,6 +306,19 @@ pub enum ColorMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RendererMode {
+    #[default]
+    Auto,
+    Sixel,
+    Kitty,
+    #[value(name = "iterm2")]
+    Iterm2,
+    #[value(name = "halfblock")]
+    HalfBlock,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IpcMode {
@@ -313,6 +333,7 @@ pub struct FileConfig {
     pub name: Option<String>,
     pub completion_duration: Option<u64>,
     pub color: Option<ColorMode>,
+    pub renderer: Option<RendererMode>,
     pub compact: Option<bool>,
     pub reduced_motion: Option<bool>,
     pub ipc: Option<IpcMode>,
@@ -329,6 +350,7 @@ pub struct CliOverrides {
     pub name: bool,
     pub completion_duration: bool,
     pub color: bool,
+    pub renderer: bool,
     pub compact: bool,
     pub reduced_motion: bool,
     pub ipc: bool,
@@ -340,6 +362,7 @@ impl CliOverrides {
             name: is_command_line(matches, "name"),
             completion_duration: is_command_line(matches, "completion_duration"),
             color: is_command_line(matches, "color"),
+            renderer: is_command_line(matches, "renderer"),
             compact: is_command_line(matches, "compact"),
             reduced_motion: is_command_line(matches, "reduced_motion"),
             ipc: is_command_line(matches, "ipc"),
@@ -352,6 +375,7 @@ pub struct ResolvedConfig {
     pub name: String,
     pub completion_duration: u64,
     pub color: ColorMode,
+    pub renderer: RendererMode,
     pub compact: bool,
     pub reduced_motion: bool,
     pub ipc: IpcMode,
@@ -376,6 +400,12 @@ impl ResolvedConfig {
                 cli.color
             } else {
                 file.and_then(|config| config.color).unwrap_or(cli.color)
+            },
+            renderer: if overrides.renderer {
+                cli.renderer
+            } else {
+                file.and_then(|config| config.renderer)
+                    .unwrap_or(cli.renderer)
             },
             compact: if overrides.compact {
                 cli.compact
@@ -437,20 +467,20 @@ fn normalize_cli_args(mut args: Vec<OsString>) -> Vec<OsString> {
         .filter(|index| *index > run_index);
     let search_end = separator.unwrap_or(args.len());
 
-    let mut dock_tokens = Vec::new();
+    let mut lifted_tokens = Vec::new();
     let mut kept = Vec::with_capacity(args.len());
     let mut index = 0;
     while index < args.len() {
         if index > run_index && index < search_end {
             let text = args[index].to_string_lossy();
-            if text == "--dock" && index + 1 < search_end {
-                dock_tokens.push(args[index].clone());
-                dock_tokens.push(args[index + 1].clone());
+            if (text == "--dock" || text == "--renderer") && index + 1 < search_end {
+                lifted_tokens.push(args[index].clone());
+                lifted_tokens.push(args[index + 1].clone());
                 index += 2;
                 continue;
             }
-            if text.starts_with("--dock=") {
-                dock_tokens.push(args[index].clone());
+            if text.starts_with("--dock=") || text.starts_with("--renderer=") {
+                lifted_tokens.push(args[index].clone());
                 index += 1;
                 continue;
             }
@@ -458,9 +488,9 @@ fn normalize_cli_args(mut args: Vec<OsString>) -> Vec<OsString> {
         kept.push(args[index].clone());
         index += 1;
     }
-    if !dock_tokens.is_empty() {
+    if !lifted_tokens.is_empty() {
         let insert_at = run_index + 1;
-        kept.splice(insert_at..insert_at, dock_tokens);
+        kept.splice(insert_at..insert_at, lifted_tokens);
     }
     args = kept;
     args
@@ -498,6 +528,7 @@ mod tests {
             DEFAULT_COMPLETION_DURATION_SECS
         );
         assert_eq!(parsed.cli.color, ColorMode::Auto);
+        assert_eq!(parsed.cli.renderer, RendererMode::Auto);
         assert!(!parsed.cli.compact);
         assert!(!parsed.cli.reduced_motion);
         assert_eq!(parsed.cli.ipc, IpcMode::Both);
@@ -510,6 +541,7 @@ mod tests {
             name: Some("FileFox".to_owned()),
             completion_duration: Some(90),
             color: Some(ColorMode::Ansi16),
+            renderer: Some(RendererMode::Kitty),
             compact: Some(true),
             reduced_motion: Some(true),
             ipc: Some(IpcMode::Jsonl),
@@ -530,6 +562,7 @@ mod tests {
         assert_eq!(resolved.name, "CliFox");
         assert_eq!(resolved.completion_duration, 30);
         assert_eq!(resolved.color, ColorMode::Ansi16);
+        assert_eq!(resolved.renderer, RendererMode::Kitty);
         assert!(resolved.compact);
         assert!(resolved.reduced_motion);
         assert_eq!(resolved.ipc, IpcMode::Jsonl);
@@ -591,6 +624,32 @@ mod tests {
             }
         }
 
+        for (spelling, expected) in [
+            ("auto", RendererMode::Auto),
+            ("sixel", RendererMode::Sixel),
+            ("kitty", RendererMode::Kitty),
+            ("iterm2", RendererMode::Iterm2),
+            ("halfblock", RendererMode::HalfBlock),
+        ] {
+            let parsed = ParsedCli::try_parse_from([
+                "termibble",
+                "run",
+                "codex",
+                "--renderer",
+                spelling,
+                "--model",
+                "test",
+            ])
+            .expect("valid renderer mode");
+            assert_eq!(parsed.cli.renderer, expected);
+            match parsed.cli.command {
+                Command::Run { args, .. } => {
+                    assert_eq!(args, vec!["--model".to_owned(), "test".to_owned()])
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
         let watch = ParsedCli::try_parse_from([
             "termibble",
             "watch",
@@ -605,14 +664,25 @@ mod tests {
         match watch.cli.command {
             Command::Watch {
                 agent,
+                demo,
                 session,
                 runtime_dir,
             } => {
                 assert_eq!(agent, WatchAgent::Gemini);
+                assert!(!demo);
                 assert_eq!(session.as_deref(), Some("watch-session"));
                 assert_eq!(runtime_dir, Some(PathBuf::from("watch-root")));
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+
+        for spelling in ["--demo", "--cycle-states"] {
+            let watch_demo = ParsedCli::try_parse_from(["termibble", "watch", spelling])
+                .expect("valid watch demo flag");
+            assert!(matches!(
+                watch_demo.cli.command,
+                Command::Watch { demo: true, .. }
+            ));
         }
 
         let emit =
@@ -739,6 +809,7 @@ mod tests {
 name = "ConfigFox"
 completion_duration = 42
 color = "256"
+renderer = "sixel"
 compact = true
 reduced_motion = true
 ipc = "jsonl"
@@ -749,6 +820,7 @@ ipc = "jsonl"
         assert_eq!(file.name.as_deref(), Some("ConfigFox"));
         assert_eq!(file.completion_duration, Some(42));
         assert_eq!(file.color, Some(ColorMode::Ansi256));
+        assert_eq!(file.renderer, Some(RendererMode::Sixel));
         assert_eq!(file.compact, Some(true));
         assert_eq!(file.reduced_motion, Some(true));
         assert_eq!(file.ipc, Some(IpcMode::Jsonl));
@@ -756,6 +828,10 @@ ipc = "jsonl"
         let parsed = ParsedCli::try_parse_from(["termibble", "--color", "256", "doctor"])
             .expect("valid color value");
         assert_eq!(parsed.cli.color, ColorMode::Ansi256);
+        let parsed =
+            ParsedCli::try_parse_from(["termibble", "run", "--renderer=halfblock", "codex"])
+                .expect("valid renderer spelling");
+        assert_eq!(parsed.cli.renderer, RendererMode::HalfBlock);
 
         let doctor = ParsedCli::try_parse_from([
             "termibble",

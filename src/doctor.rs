@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::cli::ColorMode;
+use crate::cli::{ColorMode, RendererMode};
 use crate::core_state::{AgentSource, EventKind, NormalizedEvent, PetState};
 use crate::ipc_bus::protocol::validate_session_id;
 use crate::ipc_bus::session::{
@@ -17,11 +17,12 @@ use crate::ipc_bus::session::{
 };
 use crate::ipc_bus::{EmitOutcome, IpcBus, IpcBusConfig, IpcClient, Transport, TransportMode};
 use crate::sprite_engine::capability::{
-    ColorTier, HostPlatform, TerminalEnv, detect_capabilities_with_env,
+    ColorTier, GraphicsProtocol, HostPlatform, TerminalEnv, detect_capabilities_with_env,
+    detect_graphics_protocol_with_env,
 };
 use crate::sprite_engine::{
-    PixelToken, SpriteTier, compact_grid, frame, frame_count, minimal_badge, select_tier,
-    standard_grid,
+    PixelToken, SpriteTier, compact_grid, frame, frame_count, minimal_badge, native_grid,
+    select_tier, standard_grid,
 };
 
 pub const DOCTOR_REPORT_VERSION: u8 = 1;
@@ -78,10 +79,12 @@ pub struct DoctorEnvironment {
     pub terminal_env: TerminalEnv,
     pub utf8_locale: Option<bool>,
     pub color_mode: ColorMode,
+    pub renderer_mode: RendererMode,
     pub force_compact: bool,
     pub sessions_root: PathBuf,
     pub home_dir: Option<PathBuf>,
     pub project_dir: Option<PathBuf>,
+    pub current_exe: Option<PathBuf>,
     pub path_env: Option<String>,
     pub pathext: Option<String>,
     pub selftest_temp_root: Option<PathBuf>,
@@ -91,6 +94,7 @@ impl DoctorEnvironment {
     pub fn from_process(
         runtime_dir: Option<PathBuf>,
         color_mode: ColorMode,
+        renderer_mode: RendererMode,
         force_compact: bool,
     ) -> Self {
         let stdin_is_tty = io::stdin().is_terminal();
@@ -105,10 +109,12 @@ impl DoctorEnvironment {
             terminal_env: TerminalEnv::from_process(),
             utf8_locale: process_utf8_locale(),
             color_mode,
+            renderer_mode,
             force_compact,
             sessions_root,
             home_dir: process_home_dir(),
             project_dir: env::current_dir().ok(),
+            current_exe: env::current_exe().ok(),
             path_env: env_case_insensitive("PATH"),
             pathext: env_case_insensitive("PATHEXT"),
             selftest_temp_root: Some(env::temp_dir()),
@@ -169,7 +175,9 @@ pub fn run_doctor(environment: &DoctorEnvironment) -> DoctorReport {
     checks.push(check_terminal_size(environment));
     let capabilities =
         detect_capabilities_with_env(&environment.terminal_env, environment.color_mode);
-    checks.push(check_color(capabilities.color_tier));
+    let graphics_protocol =
+        detect_graphics_protocol_with_env(&environment.terminal_env, environment.renderer_mode);
+    checks.push(check_color(capabilities.color_tier, graphics_protocol));
     checks.push(check_synchronized_output(capabilities.synchronized_output));
     checks.push(check_unicode(environment));
     checks.push(check_sprites());
@@ -194,6 +202,7 @@ pub fn run_doctor(environment: &DoctorEnvironment) -> DoctorReport {
         "agent.gemini",
         "Gemini CLI",
     ));
+    checks.push(check_termibble_path(environment));
     checks.push(check_hooks(environment, true));
     checks.push(check_hooks(environment, false));
 
@@ -280,14 +289,24 @@ fn check_terminal_size(environment: &DoctorEnvironment) -> DoctorCheck {
     }
 }
 
-fn check_color(tier: ColorTier) -> DoctorCheck {
+fn check_color(tier: ColorTier, graphics_protocol: GraphicsProtocol) -> DoctorCheck {
+    let graphics = graphics_protocol.as_str();
     match tier {
-        ColorTier::TrueColor => pass("terminal.color", "TrueColor (24-bit) output enabled"),
-        ColorTier::Ansi256 => pass("terminal.color", "ANSI-256 color output enabled"),
-        ColorTier::Ansi16 => pass("terminal.color", "ANSI-16 color output enabled"),
+        ColorTier::TrueColor => pass(
+            "terminal.color",
+            format!("TrueColor (24-bit) output enabled; graphics renderer: {graphics}"),
+        ),
+        ColorTier::Ansi256 => pass(
+            "terminal.color",
+            format!("ANSI-256 color output enabled; graphics renderer: {graphics}"),
+        ),
+        ColorTier::Ansi16 => pass(
+            "terminal.color",
+            format!("ANSI-16 color output enabled; graphics renderer: {graphics}"),
+        ),
         ColorTier::NoColor => warn(
             "terminal.color",
-            "NoColor / ASCII fallback is active",
+            format!("NoColor / ASCII fallback is active; graphics renderer: {graphics}"),
             "Unset NO_COLOR / TERM=dumb or pass --color truecolor|256|16 to enable color.",
         ),
     }
@@ -360,7 +379,11 @@ fn check_sprites() -> DoctorCheck {
     match verify_baked_sprites() {
         Ok(()) => pass(
             "sprite.integrity",
-            "baked Ember frames verified (4 idle, 6 working, 4 completed, 4 waiting/error)",
+            format!(
+                "baked Ember frames verified (4 idle, 6 working, 4 completed, 4 waiting/error; native 1:1 grid {}x{})",
+                crate::sprite_engine::frames::NATIVE_PIXEL_WIDTH,
+                crate::sprite_engine::frames::NATIVE_PIXEL_HEIGHT
+            ),
         ),
         Err(reason) => fail(
             "sprite.integrity",
@@ -424,6 +447,20 @@ fn verify_baked_sprites() -> Result<(), String> {
                     compact.height()
                 ));
             }
+            let native = native_grid(state, frame_index)
+                .ok_or_else(|| format!("{state:?} missing native frame {frame_index}"))?;
+            if (native.width(), native.height())
+                != (
+                    crate::sprite_engine::frames::NATIVE_PIXEL_WIDTH,
+                    crate::sprite_engine::frames::NATIVE_PIXEL_HEIGHT,
+                )
+            {
+                return Err(format!(
+                    "{state:?} native frame {frame_index} is {}x{}",
+                    native.width(),
+                    native.height()
+                ));
+            }
             for tier in [
                 SpriteTier::Standard,
                 SpriteTier::Compact,
@@ -455,6 +492,7 @@ fn verify_baked_sprites() -> Result<(), String> {
         };
         if standard_grid(input, frame_index) != standard_grid(error, frame_index)
             || compact_grid(input, frame_index) != compact_grid(error, frame_index)
+            || native_grid(input, frame_index) != native_grid(error, frame_index)
             || minimal_badge(input, frame_index) != minimal_badge(error, frame_index)
         {
             return Err(format!(
@@ -852,12 +890,19 @@ pub fn find_executable(
     pathext: Option<&str>,
     platform: HostPlatform,
 ) -> bool {
+    find_executable_path(name, path_env, pathext, platform).is_some()
+}
+
+pub fn find_executable_path(
+    name: &str,
+    path_env: Option<&str>,
+    pathext: Option<&str>,
+    platform: HostPlatform,
+) -> Option<PathBuf> {
     if name.is_empty() {
-        return false;
+        return None;
     }
-    let Some(path_env) = path_env else {
-        return false;
-    };
+    let path_env = path_env?;
     let separator = if platform == HostPlatform::Windows {
         ';'
     } else {
@@ -890,16 +935,73 @@ pub fn find_executable(
                 }
             }
             if candidates.iter().any(|candidate| candidate.is_file()) {
-                return true;
+                return candidates.into_iter().find(|candidate| candidate.is_file());
             }
         } else {
             let candidate = directory.join(name);
             if candidate.is_file() && is_executable(&candidate) {
-                return true;
+                return Some(candidate);
             }
         }
     }
-    false
+    None
+}
+
+fn check_termibble_path(environment: &DoctorEnvironment) -> DoctorCheck {
+    let found = find_executable_path(
+        "termibble",
+        environment.path_env.as_deref(),
+        environment.pathext.as_deref(),
+        environment.terminal_env.platform,
+    );
+    let current = environment.current_exe.as_deref();
+    match (found, current) {
+        (Some(found), Some(current)) if same_file_path(&found, current) => pass(
+            "binary.path",
+            format!(
+                "termibble on PATH matches running binary ({})",
+                found.display()
+            ),
+        ),
+        (Some(found), Some(current)) => warn(
+            "binary.path",
+            format!(
+                "termibble on PATH ({}) differs from running binary ({})",
+                found.display(),
+                current.display()
+            ),
+            format!(
+                "Update the PATH copy so hooks invoke this build: `cargo install --path . --force` or copy `{}` to `{}`.",
+                current.display(),
+                found.display()
+            ),
+        ),
+        (None, Some(current)) => warn(
+            "binary.path",
+            "termibble was not found on PATH; Codex hooks cannot invoke `termibble emit`",
+            format!(
+                "Copy `{}` into a PATH directory or run `cargo install --path . --force`.",
+                current.display()
+            ),
+        ),
+        (_, None) => warn(
+            "binary.path",
+            "could not determine the running Termibble executable path",
+            "Run `termibble doctor` from the installed binary or ensure `termibble` is on PATH.",
+        ),
+    }
+}
+
+fn same_file_path(first: &Path, second: &Path) -> bool {
+    let first = fs::canonicalize(first).unwrap_or_else(|_| first.to_path_buf());
+    let second = fs::canonicalize(second).unwrap_or_else(|_| second.to_path_buf());
+    if cfg!(windows) {
+        first
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&second.to_string_lossy())
+    } else {
+        first == second
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -918,19 +1020,12 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn check_hooks(environment: &DoctorEnvironment, gemini: bool) -> DoctorCheck {
-    let (id, label, hint) = if gemini {
-        (
-            "hooks.gemini",
-            "Gemini CLI",
-            "Add termibble emit --agent gemini hooks to ~/.gemini/settings.json (Windows: %USERPROFILE%\\.gemini\\settings.json) or .gemini/settings.json; merge non-destructively (see README).",
-        )
-    } else {
-        (
-            "hooks.codex",
-            "Codex CLI",
-            "Add termibble emit --agent codex hooks to ~/.codex/hooks.json or ~/.codex/config.toml (Windows: %USERPROFILE%\\.codex\\...); merge non-destructively (see README).",
-        )
-    };
+    if !gemini {
+        return check_codex_hooks(environment);
+    }
+    let id = "hooks.gemini";
+    let label = "Gemini CLI";
+    let hint = "Add termibble emit --agent gemini hooks to ~/.gemini/settings.json (Windows: %USERPROFILE%\\.gemini\\settings.json) or .gemini/settings.json; merge non-destructively (see README).";
 
     let candidates = hook_candidates(environment, gemini);
     let mut configured = 0_usize;
@@ -961,6 +1056,170 @@ fn check_hooks(environment: &DoctorEnvironment, gemini: bool) -> DoctorCheck {
             format!("no {label} Termibble hook configuration detected"),
             hint,
         )
+    }
+}
+
+const REQUIRED_CODEX_HOOK_EVENTS: [&str; 4] = [
+    "UserPromptSubmit",
+    "PreToolUse",
+    "Stop",
+    "PermissionRequest",
+];
+
+fn check_codex_hooks(environment: &DoctorEnvironment) -> DoctorCheck {
+    let hooks_path = environment
+        .home_dir
+        .as_ref()
+        .map(|home| home.join(".codex").join("hooks.json"));
+    let display_path = hooks_path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "~/.codex/hooks.json".to_owned());
+    let audit = audit_codex_hooks(environment);
+    if audit.unreadable {
+        return warn(
+            "hooks.codex",
+            format!(
+                "Codex hook config exists but could not be fully inspected safely ({display_path})"
+            ),
+            format!(
+                "Verify {display_path} contains Termibble entries for {} using `termibble emit --agent codex`; merge non-destructively (see README).",
+                REQUIRED_CODEX_HOOK_EVENTS.join(", ")
+            ),
+        );
+    }
+    if audit.missing.is_empty() {
+        return pass(
+            "hooks.codex",
+            format!(
+                "Codex Termibble hooks verified in {display_path} ({})",
+                REQUIRED_CODEX_HOOK_EVENTS.join(", ")
+            ),
+        );
+    }
+
+    let missing = audit.missing.join(", ");
+    let found = if audit.present.is_empty() {
+        "none".to_owned()
+    } else {
+        audit.present.join(", ")
+    };
+    let message = if audit.present.is_empty() {
+        format!("no Termibble Codex hooks detected in {display_path}")
+    } else {
+        format!(
+            "Termibble Codex hooks incomplete in {display_path}; missing: {missing} (found: {found})"
+        )
+    };
+    warn(
+        "hooks.codex",
+        message,
+        format!(
+            "Merge Termibble `emit --agent codex` hooks for {missing} into {display_path} non-destructively (preserve existing hooks), then re-trust hooks in Codex or pass --dangerously-bypass-hook-trust. See README for the ready-to-paste snippet."
+        ),
+    )
+}
+
+#[derive(Default)]
+struct CodexHookAudit {
+    present: Vec<String>,
+    missing: Vec<String>,
+    unreadable: bool,
+}
+
+fn audit_codex_hooks(environment: &DoctorEnvironment) -> CodexHookAudit {
+    let mut present_flags = [false; REQUIRED_CODEX_HOOK_EVENTS.len()];
+    let mut unreadable = false;
+    let mut candidates = Vec::new();
+    if let Some(home) = &environment.home_dir {
+        candidates.push(home.join(".codex").join("hooks.json"));
+    }
+    if let Some(project) = &environment.project_dir {
+        push_unique(&mut candidates, project.join(".codex").join("hooks.json"));
+    }
+    for path in &candidates {
+        match inspect_codex_hooks_file(path, &mut present_flags) {
+            HookFileStatus::Missing | HookFileStatus::NoTermibbleEntry => {}
+            HookFileStatus::Configured => {}
+            HookFileStatus::UnreadableOrTooLarge => unreadable = true,
+        }
+    }
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for (index, event) in REQUIRED_CODEX_HOOK_EVENTS.iter().enumerate() {
+        if present_flags[index] {
+            present.push((*event).to_owned());
+        } else {
+            missing.push((*event).to_owned());
+        }
+    }
+    CodexHookAudit {
+        present,
+        missing,
+        unreadable,
+    }
+}
+
+fn inspect_codex_hooks_file(path: &Path, present_flags: &mut [bool]) -> HookFileStatus {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return HookFileStatus::Missing;
+        }
+        Err(_) => return HookFileStatus::UnreadableOrTooLarge,
+    };
+    if !metadata.is_file() || metadata.len() > MAX_HOOK_CONFIG_BYTES {
+        return HookFileStatus::UnreadableOrTooLarge;
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) if bytes.len() as u64 <= MAX_HOOK_CONFIG_BYTES => bytes,
+        _ => return HookFileStatus::UnreadableOrTooLarge,
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return HookFileStatus::UnreadableOrTooLarge;
+    };
+    let Some(hooks) = value.get("hooks").and_then(serde_json::Value::as_object) else {
+        return HookFileStatus::NoTermibbleEntry;
+    };
+    let mut found_any = false;
+    for (event_key, entries) in hooks {
+        let canonical = event_key
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .map(|character| character.to_ascii_lowercase())
+            .collect::<String>();
+        if !contains_termibble_command(entries) {
+            continue;
+        }
+        found_any = true;
+        for (index, event) in REQUIRED_CODEX_HOOK_EVENTS.iter().enumerate() {
+            if *event
+                .chars()
+                .filter(|character| character.is_ascii_alphanumeric())
+                .map(|character| character.to_ascii_lowercase())
+                .collect::<String>()
+                == canonical
+            {
+                present_flags[index] = true;
+            }
+        }
+    }
+    if found_any {
+        HookFileStatus::Configured
+    } else {
+        HookFileStatus::NoTermibbleEntry
+    }
+}
+
+fn contains_termibble_command(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("termibble") && lower.contains("emit")
+        }
+        serde_json::Value::Array(items) => items.iter().any(contains_termibble_command),
+        serde_json::Value::Object(map) => map.values().any(contains_termibble_command),
+        _ => false,
     }
 }
 

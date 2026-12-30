@@ -6,7 +6,7 @@ use crate::ipc_bus::protocol::IpcError;
 use super::{
     DEFAULT_CODEX_SESSION_ID, HookEnv, HookTranslation, IgnoreReason, build_hook_event,
     canonical_event_name, extract_event_name, extract_seq, extract_session_id, has_error_indicator,
-    notification_indicates_error, payload_bool,
+    is_explicit_denial, notification_indicates_error, payload_bool,
 };
 
 const CODEX_SESSION_KEYS: [&str; 8] = [
@@ -30,29 +30,67 @@ pub fn translate(
     let canonical = canonical_event_name(raw_name);
 
     let event = match canonical.as_str() {
-        "sessionstart" | "sessionstarted" | "threadstarted" => EventKind::SessionStarted,
-        "sessionend" | "sessionended" | "threadended" => EventKind::SessionEnded,
+        "sessionstart" | "sessionstarted" | "threadstart" | "threadstarted"
+        | "conversationstart" => EventKind::SessionStarted,
+        "sessionend" | "sessionended" | "threadend" | "threadended" | "detach" | "detached" => {
+            EventKind::SessionEnded
+        }
         "userpromptsubmit" | "beforeagent" | "promptsubmit" | "taskstarted" | "turnstarted"
-        | "turnstart" | "agentturnstart" => EventKind::TaskStarted,
-        "pretooluse" | "posttooluse" | "beforetool" | "aftertool" | "beforemodel"
-        | "aftermodel" | "tooluse" | "toolcall" | "agentmessage" | "agentreasoning"
+        | "turnstart" | "agentturnstart" | "promptsubmitted" => EventKind::TaskStarted,
+        // Any tool/model activity is a working heartbeat. Non-fatal tool
+        // failures/retries deliberately stay here instead of spiking to ERROR.
+        "pretooluse" | "posttooluse" | "toolusefailure" | "toolusefailed"
+        | "posttoolusefailure" | "posttoolusefailed" | "pretoolusefailure" | "pretoolusefailed"
+        | "toolfailed" | "toolretry" | "toolerror" | "beforetool" | "aftertool" | "beforemodel"
+        | "aftermodel" | "premodelrequest" | "postmodelrequest" | "modelrequest"
+        | "modelresponse" | "tooluse" | "toolcall" | "agentmessage" | "agentreasoning"
         | "responsedelta" | "streamchunk" | "heartbeat" | "activityheartbeat" | "turndelta"
         | "itemdelta" | "execapprovalbegin" | "itemstarted" | "itemcompleted"
-        | "execcommandbegin" | "execcommandend" | "applypatchbegin" | "applypatchend"
-        | "premodelrequest" | "postmodelrequest" => EventKind::ActivityHeartbeat,
+        | "execcommandbegin" | "execcommandend" | "applypatchbegin" | "applypatchend" => {
+            EventKind::ActivityHeartbeat
+        }
         "notification"
         | "permissionrequest"
+        | "permissionrequested"
         | "approvalrequest"
+        | "approvalrequested"
+        | "requestapproval"
         | "execapprovalrequested"
+        | "execapprovalrequest"
+        | "applypatchapprovalrequest"
+        | "itemrequestapproval"
+        | "toolapprovalrequest"
         | "attentionneeded"
         | "elicitation"
-        | "toolpermission" => EventKind::AttentionNeeded,
-        "attentionresolved" | "approvalresolved" | "execapprovalresolved" | "permissiongranted" => {
-            EventKind::AttentionResolved
+        | "elicitationrequest"
+        | "inputrequest"
+        | "inputrequested"
+        | "inputrequired"
+        | "userinputrequest"
+        | "requestuserinput"
+        | "toolpermission" => {
+            if is_explicit_denial(map) {
+                EventKind::TaskFailed
+            } else {
+                EventKind::AttentionNeeded
+            }
+        }
+        "attentionresolved"
+        | "approvalresolved"
+        | "execapprovalresolved"
+        | "permissiongranted"
+        | "permissionresolved"
+        | "approvalgranted"
+        | "inputresolved" => {
+            if is_explicit_denial(map) {
+                EventKind::TaskFailed
+            } else {
+                EventKind::AttentionResolved
+            }
         }
         "stop" | "stophook" | "afteragent" | "agentturncomplete" | "turncompleted"
-        | "turncomplete" | "taskcompleted" => {
-            if has_error_indicator(map) {
+        | "turncomplete" | "taskcompleted" | "taskcomplete" => {
+            if has_error_indicator(map) || is_explicit_denial(map) {
                 EventKind::TaskFailed
             } else {
                 EventKind::TaskCompleted
@@ -66,13 +104,29 @@ pub fn translate(
         | "agentturnfailed"
         | "agenterror"
         | "error"
+        | "fatal"
+        | "fatalerror"
+        | "sessionerror"
+        | "threadfailed"
+        | "modelfailed"
+        | "modelerror"
+        | "requestfailed"
+        | "hookerror"
         | "rpcerror"
         | "permissiondenied"
+        | "permissiondeny"
+        | "permissionrejected"
         | "approvaldenied"
+        | "approvaldeny"
+        | "approvalrejected"
         | "execapprovaldenied"
-        | "toolpermissiondenied" => EventKind::TaskFailed,
+        | "execapprovalrejected"
+        | "toolpermissiondenied"
+        | "toolpermissionrejected"
+        | "denied" => EventKind::TaskFailed,
         "cancel" | "taskcancelled" | "taskcanceled" | "turncancelled" | "turncanceled"
-        | "abort" | "interrupt" | "userinterrupt" | "interrupted" => EventKind::TaskCancelled,
+        | "turnaborted" | "abort" | "aborted" | "interrupt" | "interruption" | "userinterrupt"
+        | "interrupted" => EventKind::TaskCancelled,
         "subagentstart"
         | "subagentstarted"
         | "collabagentspawnbegin"

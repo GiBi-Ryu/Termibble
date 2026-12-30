@@ -432,6 +432,7 @@ pub struct IpcClient {
     transport: TransportMode,
     sessions_root: Option<PathBuf>,
     session_override: Option<String>,
+    session_fallback: bool,
     tcp_timeout: Duration,
 }
 
@@ -441,6 +442,7 @@ impl IpcClient {
             transport,
             sessions_root: None,
             session_override: None,
+            session_fallback: false,
             tcp_timeout: DEFAULT_CLIENT_TIMEOUT,
         }
     }
@@ -452,6 +454,13 @@ impl IpcClient {
 
     pub fn with_session(mut self, session_id: impl Into<String>) -> Self {
         self.session_override = Some(session_id.into());
+        self
+    }
+
+    /// If an explicit/env session id is stale or missing, retry discovery
+    /// through `latest.json` and the live `session.json` scan.
+    pub fn with_session_fallback(mut self, fallback: bool) -> Self {
+        self.session_fallback = fallback;
         self
     }
 
@@ -471,7 +480,15 @@ impl IpcClient {
             .clone()
             .map(normalize_root)
             .unwrap_or_else(default_sessions_root);
-        match resolve_active_session(&root, self.session_override.as_deref()) {
+        let resolved = match resolve_active_session(&root, self.session_override.as_deref()) {
+            Err(IpcError::NoActiveSession)
+                if self.session_fallback && self.session_override.is_some() =>
+            {
+                resolve_active_session(&root, None)
+            }
+            other => other,
+        };
+        match resolved {
             Ok(descriptor) => self.send_to_descriptor(&descriptor, event),
             Err(IpcError::NoActiveSession) => Ok(EmitOutcome::NoActiveSession),
             Err(error) => Err(error),
@@ -614,10 +631,10 @@ impl IpcStateBridge {
     }
 }
 
-/// Gemini model/tool lifecycle hooks are heartbeats, with PRD-required
-/// state-aware behavior: enter WORKING when idle and resolve a pending
-/// WAITING_INPUT prompt when tool/model execution resumes. Other agents keep
-/// the pure no-op heartbeat semantics enforced by `core_state`.
+/// Gemini model/tool lifecycle heartbeats are expressed as explicit
+/// TaskStarted / AttentionResolved transitions for backwards compatibility.
+/// Codex heartbeats rely on `StateMachine`'s own wake-on-activity rule, so
+/// Codex activity wakes every sleeping state even without an earlier prompt.
 fn resolve_bridge_event(event: &NormalizedEvent, state: PetState) -> NormalizedEvent {
     if event.agent == AgentSource::Gemini && event.event == EventKind::ActivityHeartbeat {
         match state {

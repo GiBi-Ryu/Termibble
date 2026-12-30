@@ -277,27 +277,82 @@ fn is_codex_specific_event(canonical: &str) -> bool {
     matches!(
         canonical,
         "userpromptsubmit"
+            | "promptsubmitted"
             | "pretooluse"
             | "posttooluse"
+            | "posttoolusefailure"
+            | "posttoolusefailed"
+            | "pretoolusefailure"
+            | "toolusefailure"
+            | "toolfailed"
+            | "toolretry"
+            | "toolerror"
             | "stop"
             | "stophook"
+            | "taskfailed"
+            | "turnfailed"
+            | "turnerror"
+            | "turnstarted"
+            | "turncompleted"
+            | "turncancelled"
+            | "turnaborted"
+            | "fatal"
+            | "fatalerror"
+            | "rpcerror"
+            | "sessionerror"
+            | "threadfailed"
+            | "modelfailed"
+            | "modelerror"
+            | "requestfailed"
+            | "hookerror"
             | "subagentstart"
             | "subagentstop"
             | "agentturncomplete"
             | "agentturnstart"
             | "agentturnfailed"
+            | "permissionrequest"
+            | "permissionrequested"
             | "execapprovalrequested"
+            | "approvalrequest"
+            | "approvalrequested"
+            | "requestapproval"
+            | "applypatchapprovalrequest"
+            | "itemrequestapproval"
+            | "toolapprovalrequest"
             | "execapprovalresolved"
+            | "permissiondenied"
+            | "permissionrejected"
+            | "approvalrejected"
+            | "approvaldenied"
+            | "execapprovalrejected"
+            | "toolpermissionrejected"
             | "execcommandbegin"
             | "execcommandend"
             | "applypatchbegin"
             | "applypatchend"
             | "collabagentspawnbegin"
             | "collabagentspawnend"
-            | "turnstarted"
-            | "turncompleted"
-            | "turnfailed"
-            | "turncancelled"
+            | "premodelrequest"
+            | "postmodelrequest"
+            | "modelrequest"
+            | "modelresponse"
+            | "interrupt"
+            | "interruption"
+            | "threadstart"
+            | "threadend"
+            | "conversationstart"
+            | "detach"
+            | "precompact"
+            | "postcompact"
+            | "execapprovalbegin"
+            | "execapprovalrequest"
+            | "execapprovaldenied"
+            | "inputrequest"
+            | "inputrequested"
+            | "inputrequired"
+            | "userinputrequest"
+            | "requestuserinput"
+            | "elicitationrequest"
     )
 }
 
@@ -551,6 +606,9 @@ pub(crate) fn notification_indicates_error(map: &Map<String, Value>) -> bool {
                 || lower.contains("fail")
                 || lower.contains("fatal")
                 || lower.contains("crash")
+                || lower.contains("denied")
+                || lower.contains("rejected")
+                || lower.contains("blocked")
             {
                 return true;
             }
@@ -597,4 +655,71 @@ fn value_is_truthy(value: &Value) -> bool {
 pub(crate) fn payload_bool(map: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
     keys.iter()
         .find_map(|key| map.get(*key).and_then(Value::as_bool))
+}
+
+/// Returns true only for an explicit negative approval/permission decision.
+/// Missing fields and unrelated payload text never imply a denial.
+pub(crate) fn is_explicit_denial(map: &Map<String, Value>) -> bool {
+    const TEXT_DECISION_KEYS: [&str; 8] = [
+        "decision",
+        "verdict",
+        "approval",
+        "permission",
+        "resolution",
+        "result",
+        "outcome",
+        "status",
+    ];
+    const BOOLEAN_APPROVAL_KEYS: [&str; 3] = ["approved", "allowed", "granted"];
+
+    for key in BOOLEAN_APPROVAL_KEYS {
+        if map.get(key).and_then(Value::as_bool) == Some(false) {
+            return true;
+        }
+    }
+    for key in TEXT_DECISION_KEYS {
+        let Some(value) = map.get(key) else {
+            continue;
+        };
+        if let Some(text) = value.as_str() {
+            let canonical = canonical_event_name(text);
+            if matches!(
+                canonical.as_str(),
+                "deny"
+                    | "denied"
+                    | "reject"
+                    | "rejected"
+                    | "decline"
+                    | "declined"
+                    | "block"
+                    | "blocked"
+                    | "refuse"
+                    | "refused"
+                    | "notapproved"
+                    | "notallowed"
+                    | "notgranted"
+            ) || canonical.contains("denied")
+                || canonical.contains("rejected")
+                || canonical.contains("disallowed")
+                || canonical.contains("declined")
+            {
+                return true;
+            }
+        }
+        if let Value::Object(nested) = value
+            && nested
+                .get("decision")
+                .and_then(Value::as_str)
+                .is_some_and(|text| {
+                    let canonical = canonical_event_name(text);
+                    matches!(
+                        canonical.as_str(),
+                        "deny" | "denied" | "reject" | "rejected" | "decline" | "declined"
+                    )
+                })
+        {
+            return true;
+        }
+    }
+    false
 }

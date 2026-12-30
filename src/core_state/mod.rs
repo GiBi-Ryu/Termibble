@@ -138,7 +138,7 @@ impl StateMachine {
         match event.event {
             EventKind::SessionStarted => self.reset_to_idle(),
             EventKind::TaskStarted => self.start_task(),
-            EventKind::ActivityHeartbeat => {}
+            EventKind::ActivityHeartbeat => self.activity_heartbeat(),
             EventKind::SubagentStarted => self.start_subagent(),
             EventKind::SubagentStopped => self.stop_subagent(now_ms),
             EventKind::AttentionNeeded => {
@@ -168,23 +168,30 @@ impl StateMachine {
         self.pending_completion = false;
     }
 
-    fn start_subagent(&mut self) {
-        self.active_subagents = self.active_subagents.saturating_add(1);
-
-        match self.state {
-            PetState::Idle | PetState::Completed => {
-                self.state = PetState::Working;
-                self.completion_deadline_ms = None;
-                self.pending_completion = false;
-            }
-            PetState::Working => {
-                self.completion_deadline_ms = None;
-            }
-            PetState::WaitingInput { .. } => {}
+    fn activity_heartbeat(&mut self) {
+        // Tool/model activity means a live turn is running. Waking from IDLE,
+        // COMPLETED, or WAITING_INPUT prevents Ember sleeping when an early
+        // prompt hook was missed; WORKING stays a strict no-op for frame_idx.
+        if self.state != PetState::Working {
+            self.start_task();
         }
     }
 
+    fn start_subagent(&mut self) {
+        if self.state != PetState::Working {
+            // A subagent can start before (or after a missed) top-level prompt
+            // hook. Treat it as live activity and wake every sleeping state.
+            self.start_task();
+        }
+        self.active_subagents = self.active_subagents.saturating_add(1);
+        self.completion_deadline_ms = None;
+    }
+
     fn stop_subagent(&mut self, now_ms: u64) {
+        if self.state != PetState::Working {
+            self.start_task();
+            return;
+        }
         self.active_subagents = self.active_subagents.saturating_sub(1);
 
         if self.state == PetState::Working
@@ -213,6 +220,7 @@ impl StateMachine {
 
     fn complete_task(&mut self, now_ms: u64) {
         match self.state {
+            PetState::Idle => self.enter_completed(now_ms),
             PetState::Working | PetState::WaitingInput { .. } => {
                 self.main_turn_active = false;
                 if self.active_subagents == 0 {
@@ -223,7 +231,7 @@ impl StateMachine {
                     self.pending_completion = true;
                 }
             }
-            PetState::Idle | PetState::Completed => {}
+            PetState::Completed => {}
         }
     }
 

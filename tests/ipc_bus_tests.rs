@@ -336,8 +336,10 @@ fn malformed_oversized_and_truncated_frames_never_poison_listener_or_state() {
     let update = apply_next(&mut bridge, &bus, &clock);
     assert_eq!(update.outcome, ApplyOutcome::Applied);
     assert_eq!(update.event, heartbeat);
-    assert_eq!(bridge.state(), PetState::Completed);
-    assert_eq!(bridge.machine().completion_deadline_ms(), deadline);
+    // Codex activity (e.g. PreToolUse/PreModelRequest) wakes COMPLETED into
+    // WORKING and cancels the completion timer.
+    assert_eq!(bridge.state(), PetState::Working);
+    assert_eq!(bridge.machine().completion_deadline_ms(), None);
 
     // A subsequent normal client still succeeds.
     let preempt = event("stateful", 4, AgentSource::Codex, EventKind::TaskStarted);

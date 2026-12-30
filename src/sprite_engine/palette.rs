@@ -57,6 +57,21 @@ impl PixelToken {
         }
     }
 
+    /// RGB color for opaque palette entries; `None` for transparent pixels.
+    pub const fn rgb(self) -> Option<(u8, u8, u8)> {
+        match self {
+            Self::Transparent => None,
+            Self::Orange => Some((0xF8, 0x49, 0x0F)),
+            Self::OrangeShadow => Some((0xD6, 0x3A, 0x0C)),
+            Self::Cream => Some((0xFF, 0xF3, 0xE0)),
+            Self::CreamShadow => Some((0xF6, 0xC7, 0x8D)),
+            Self::Charcoal => Some((0x2B, 0x25, 0x23)),
+            Self::Brown => Some((0x4B, 0x30, 0x29)),
+            Self::Golden => Some((0xFF, 0xD1, 0x66)),
+            Self::Red => Some((0xFF, 0x5A, 0x36)),
+        }
+    }
+
     pub const fn color(self, tier: ColorTier) -> Color {
         match tier {
             ColorTier::TrueColor => match self {

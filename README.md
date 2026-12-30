@@ -50,7 +50,17 @@ termibble run codex --dock bottom --model gpt-5
 
 Termibble injects `TERMIBBLE_SESSION` and `TERMIBBLE_RUNTIME_DIR` into the PTY child while running its `IpcBus` in-process, so Codex hooks (`termibble emit --agent codex`) automatically drive Ember through `idle`, `working`, `completed`, `waiting_input`/`error`.
 
-Layout: `--dock <auto|right|bottom|top>` (default `auto`). At `>= 100` columns, `auto` right-docks Ember bottom-aligned beside Codex at full Standard size (`40×16` cells + 2-col gutter), taking zero vertical rows from Codex. Narrower terminals fall back to a compact bottom strip, then Minimal/Hidden, always with strictly disjoint rectangles.
+Layout: `--dock <auto|right|bottom|top>` (default `auto`). At `>= 100` columns, `auto` right-docks Ember bottom-aligned beside Codex, taking zero vertical rows from Codex. On graphics-capable terminals the dock is a sleek `24×12` cells (plus 2-col gutter; Compact `16×8`); on half-block fallback it uses the `40×16` / `28×11` cell footprints. Narrower terminals fall back to a compact bottom strip, then Minimal/Hidden, always with strictly disjoint rectangles.
+
+Graphics rendering: Ember's exact native `53×41` art grid is baked 1:1 (zero downsampling) and rendered as real screen pixels with exact integer nearest-neighbor scaling (`1×`–`4×`) via **Sixel** (auto-selected on Windows Terminal via `WT_SESSION`, WezTerm, foot, mlterm), **Kitty** (kitty/Ghostty), or **iTerm2** inline PNG, with **half-block** automatic fallback for `NO_COLOR`, `TERM=dumb`, or unsupported terminals. Use `--renderer <auto|sixel|kitty|iterm2|halfblock>` to force a protocol; for example in Windows Terminal:
+
+```powershell
+termibble run codex --renderer sixel
+# or inspect Ember standalone:
+termibble watch --renderer sixel
+```
+
+Graphics updates are diff-gated: Ember's image is re-emitted only when state, animation frame, tier, or dock placement changes, so Codex PTY typing/streaming never clears or clobbers it. The image is cleared on resize/state downgrade/teardown.
 
 `run` input:
 
@@ -60,11 +70,14 @@ Layout: `--dock <auto|right|bottom|top>` (default `auto`). At `>= 100` columns, 
 - Windows press/repeat/release key streams are filtered so `KeyEventKind::Release` never double-types.
 - Terminal resizes are debounced (16–50 ms) and immediately resize the PTY + VT parser so Codex reflows cleanly.
 
+State transitions: Codex hooks over `IpcBus` are the primary/authoritative source. Tool/model activity (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreModelRequest`, `PostModelRequest`, `SubagentStart`/`SubagentStop`) wakes Ember into `WORKING` even if an earlier prompt hook was missed; `PermissionRequest` triggers `WAITING_INPUT`; `Stop` triggers `COMPLETED`; `Interrupt`/`SessionEnd` return to `IDLE`; failures/denials map to the shared error (`?`) frames. As a secondary safety net for `run codex`, Termibble also tails the current Codex rollout JSONL envelope types (`task_started`, `function_call`/`custom_tool_call`, `task_complete`, `turn_aborted`) when no hook event has arrived recently—never reading or logging prompt text/tool contents.
+
 ### Hook-driven companion strip: `termibble watch`
 
 ```powershell
 termibble watch --agent gemini
 termibble watch --agent any --session gemini-pane
+termibble watch --demo          # cycles Idle -> Working -> WaitingInput -> Error -> Completed -> Idle every 3s
 ```
 
 ```bash
@@ -72,7 +85,7 @@ termibble watch --agent gemini
 termibble watch --agent codex --runtime-dir /tmp/termibble-sessions
 ```
 
-`watch` opens the lightweight Ember viewer strip and listens on the dual IPC bus. It writes this session's `session.json` and updates `latest.json`, so `termibble emit` calls from hooks resolve the live instance automatically. Press `q`, `Esc`, or `Ctrl+C` to exit; owned session descriptors and `latest.json` are removed on clean shutdown.
+`watch` opens the lightweight Ember viewer strip and listens on the dual IPC bus. It writes this session's `session.json` and updates `latest.json`, so `termibble emit` calls from hooks resolve the live instance automatically (and falls back to scanning live `session.json` descriptors if `latest.json` is stale). Press `q`, `Esc`, or `Ctrl+C` to exit; owned session descriptors and `latest.json` are removed on clean shutdown. Use `--demo` (alias `--cycle-states`) to cycle `Idle -> Working -> WaitingInput -> Error -> Completed -> Idle` every 3 seconds for visual verification without an agent.
 
 Both `watch` and `run` require an interactive terminal. If stdout is piped/non-TTY they exit cleanly with code `1` and a concise stderr message instead of emitting terminal escape sequences.
 
@@ -85,6 +98,7 @@ Both `watch` and `run` require an interactive terminal. If stdout is piped/non-T
 | `--name <string>` | `Ember` | Mascot name stored in configuration/metadata (UI remains sprite-only) |
 | `--completion-duration <seconds>` | `150` | Seconds COMPLETED holds before returning to IDLE |
 | `--color <auto\|truecolor\|256\|16\|none>` | `auto` | Force color tier or auto-detect (`NO_COLOR` / `TERM=dumb` honored) |
+| `--renderer <auto\|sixel\|kitty\|iterm2\|halfblock>` | `auto` | Graphics protocol for Ember; `auto` detects Windows Terminal → Sixel, kitty/Ghostty → Kitty, iTerm2 → iTerm2, else half-block |
 | `--compact` | false | Force the compact 28×22-pixel (`28×11`-cell) Ember tier |
 | `--reduced-motion` | false | Disable animation frame cycling |
 | `--ipc <both\|tcp\|jsonl>` | `both` | Select loopback TCP, watched JSONL, or both |
@@ -141,7 +155,10 @@ termibble doctor --runtime-dir C:\temp\termibble-sessions
 
 - TTY status, terminal dimensions, and selected Ember tier (`Standard`/`Compact`/`Minimal`/`Hidden`)
 - Color tier (`TrueColor`/`ANSI-256`/`ANSI-16`/`NoColor`), DEC 2026 synchronized-output support, and UTF-8 half-block suitability
-- Baked sprite integrity (frame counts, `40x32`/`28x22` native-grid dimensions, minimal badges, shared `WAITING_INPUT`/`ERROR` frames, no runtime indicator overlay)
+- Color tier and detected graphics renderer (`sixel`/`kitty`/`iterm2`/`halfblock`)
+- Baked sprite integrity (frame counts, native 1:1 `53x41` grid, `40x32`/`28x22` fallback dimensions, minimal badges, shared `WAITING_INPUT`/`ERROR` frames, no runtime indicator overlay)
+- `binary.path`: verifies `termibble` on `PATH` is the same executable as the running binary (warns with exact `cargo install --path . --force` / copy fix if missing or stale)
+- `hooks.codex`: verifies `%USERPROFILE%\.codex\hooks.json` wires Termibble `emit --agent codex` for `UserPromptSubmit`, `PreToolUse`, `Stop`, and `PermissionRequest`, listing missing events and the exact non-destructive merge fix
 - Runtime directory resolution, creatability/writability, Unix permission safety, active vs. stale session artifacts (never deleted)
 - Isolated loopback TCP + JSONL self-test in a temporary directory (cleaned up afterward)
 - Presence of `codex` and `gemini` executables on `PATH` (read-only file lookup; binaries are never executed)
@@ -166,7 +183,7 @@ Doctor exit codes: `0` when there are no `FAIL` checks (warnings are allowed), `
 | --- | --- | --- |
 | `TERMIBBLE_RUNTIME_DIR` | emit, watch, run, doctor | Overrides the sessions root directory directly (contains `<session_id>/` and `latest.json`). `run` injects it into the child. |
 | `TERMIBBLE_SESSION` | emit, run child | Selects an exact runtime session instead of `latest.json`. `run` injects it into the child; `emit` uses it when `--session` is omitted. |
-| `TERMIBBLE_DEBUG` | emit | When set to a non-empty value other than `0`, writes safe diagnostics to stderr (never raw payloads/secrets). |
+| `TERMIBBLE_DEBUG` | emit | When set to a non-empty value other than `0`, writes a structured privacy-safe line to stderr (`agent`, `event`, `target_session`, transport outcome, ignored reason) and never logs prompt text or secrets. |
 | `TERMIBBLE_EMIT_STDOUT` | emit | `json` enables exact `{}` stdout for Gemini hook invocations; `empty` disables it. CLI `--stdout` wins. |
 | `NO_COLOR` | all | Non-empty value disables colors and selects the ASCII sprite fallback under `--color auto`. |
 | `TERM`, `COLORTERM`, `TERM_PROGRAM`, `WT_SESSION` | all | Terminal capability detection (ANSI tier, UTF-8/VT, DEC 2026 sync output). |
@@ -416,7 +433,7 @@ Termibble's Codex hook translator accepts real Codex hook payloads (`hook_event_
           {
             "type": "command",
             "command": "termibble emit --agent codex",
-            "timeout": 10
+            "timeout": 3
           }
         ]
       }
@@ -447,7 +464,7 @@ When using `termibble run codex`, hooks invoked by the PTY child automatically r
 - **No raw payload persistence:** hook normalization filters raw payloads into a tiny validated event envelope (`v`, `session_id`, `seq`, `agent`, `event`, optional alert/subagent). Prompts, assistant responses, tool inputs, API keys, and stderr contents are never written to session files, emitted events, or debug stderr.
 - **PTY viewport in memory only:** `run codex` renders the child's VT100 screen state in RAM (`vt100::Parser`); no transcript or screen contents are persisted to disk.
 - **Safe doctor diagnostics:** `doctor` reads hook config files only to detect a `termibble` entry (capped at 256 KiB) and never prints file contents, environment secrets, or API keys.
-- **Baked sprites only:** Ember's art is embedded at compile time from `scripts/bake_sprites.py` at crisp native-grid resolution (Standard `40×32` px = `40×16` cells; Compact `28×22` px = `28×11` cells); there is zero runtime PNG/image loading or runtime `?`/`!`/`Z`/sparkle stamping. `WAITING_INPUT` and `ERROR` share the baked `waiting_input` frames.
+- **Baked sprites only:** Ember's art is embedded at compile time from `scripts/bake_sprites.py` as an exact 1:1 native `53×41` pixel grid (preserving every 1-px outline, eye glint, `Z`, sparkle, and `?`), plus half-block fallback grids (Standard `40×32` px = `40×16` cells; Compact `28×22` px = `28×11` cells). There is zero runtime PNG/image loading or runtime `?`/`!`/`Z`/sparkle stamping. `WAITING_INPUT` and `ERROR` share the baked `waiting_input` frames.
 - **Hook safety:** `termibble emit` exits `0` on hook runtime outcomes and prints no stdout by default so coding-agent hooks never hang or trigger retry loops.
 
 ## Development & Verification
@@ -459,4 +476,4 @@ cargo test
 cargo build --release
 ```
 
-Test suites cover the pure state machine and 150 s timer, crisp baked sprite snapshots/integrity across all tiers, loopback TCP + JSONL IPC, Codex/Gemini hook fixtures, PTY spawn/resize/input/exit-code propagation, Windows `KeyEventKind::Release` filtering, `--dock` layout disjointness, terminal restore, and `doctor` diagnostics.
+Test suites cover the pure state machine and 150 s timer, crisp native-grid and fallback sprite snapshots/integrity, Sixel/Kitty/iTerm2 encoder validity and integer scaling, graphics-protocol detection, graphics-aware dock layouts, loopback TCP + JSONL IPC, Codex/Gemini hook fixtures, PTY spawn/resize/input/exit-code propagation, Windows `KeyEventKind::Release` filtering, terminal restore, and `doctor` diagnostics.

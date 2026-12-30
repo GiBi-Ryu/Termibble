@@ -21,6 +21,7 @@ pub struct EmitOptions {
     pub auto_detect_agent: bool,
     pub transport: TransportMode,
     pub session_override: Option<String>,
+    pub session_fallback: bool,
     pub sessions_root: Option<PathBuf>,
     pub tcp_timeout: Duration,
 }
@@ -32,6 +33,7 @@ impl EmitOptions {
             auto_detect_agent: false,
             transport,
             session_override: None,
+            session_fallback: false,
             sessions_root: None,
             tcp_timeout: DEFAULT_CLIENT_TIMEOUT,
         }
@@ -43,6 +45,7 @@ impl EmitOptions {
             auto_detect_agent: true,
             transport,
             session_override: None,
+            session_fallback: false,
             sessions_root: None,
             tcp_timeout: DEFAULT_CLIENT_TIMEOUT,
         }
@@ -55,6 +58,11 @@ impl EmitOptions {
 
     pub fn with_session_override(mut self, session_override: Option<String>) -> Self {
         self.session_override = session_override;
+        self
+    }
+
+    pub fn with_session_fallback(mut self, session_fallback: bool) -> Self {
+        self.session_fallback = session_fallback;
         self
     }
 
@@ -141,6 +149,9 @@ pub fn emit_event(options: &EmitOptions, event: &NormalizedEvent) -> Result<Emit
     }
     if let Some(session_override) = &options.session_override {
         client = client.with_session(session_override.clone());
+    }
+    if options.session_fallback {
+        client = client.with_session_fallback(true);
     }
     client.send(event)
 }

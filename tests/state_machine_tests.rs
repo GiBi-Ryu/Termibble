@@ -61,12 +61,12 @@ fn full_state_transition_matrix() {
         // From IDLE
         (Idle, SessionStarted, Idle),
         (Idle, TaskStarted, Working),
-        (Idle, ActivityHeartbeat, Idle),
+        (Idle, ActivityHeartbeat, Working),
         (Idle, SubagentStarted, Working),
-        (Idle, SubagentStopped, Idle),
+        (Idle, SubagentStopped, Working),
         (Idle, AttentionNeeded, WaitingInput { kind: Input }),
         (Idle, AttentionResolved, Idle),
-        (Idle, TaskCompleted, Idle),
+        (Idle, TaskCompleted, Completed),
         (Idle, TaskCancelled, Idle),
         (Idle, TaskFailed, WaitingInput { kind: Error }),
         (Idle, SessionEnded, Idle),
@@ -85,9 +85,9 @@ fn full_state_transition_matrix() {
         // From COMPLETED
         (Completed, SessionStarted, Idle),
         (Completed, TaskStarted, Working),
-        (Completed, ActivityHeartbeat, Completed),
+        (Completed, ActivityHeartbeat, Working),
         (Completed, SubagentStarted, Working),
-        (Completed, SubagentStopped, Completed),
+        (Completed, SubagentStopped, Working),
         (Completed, AttentionNeeded, WaitingInput { kind: Input }),
         (Completed, AttentionResolved, Completed),
         (Completed, TaskCompleted, Completed),
@@ -97,21 +97,9 @@ fn full_state_transition_matrix() {
         // From WAITING_INPUT(Input)
         (WaitingInput { kind: Input }, SessionStarted, Idle),
         (WaitingInput { kind: Input }, TaskStarted, Working),
-        (
-            WaitingInput { kind: Input },
-            ActivityHeartbeat,
-            WaitingInput { kind: Input },
-        ),
-        (
-            WaitingInput { kind: Input },
-            SubagentStarted,
-            WaitingInput { kind: Input },
-        ),
-        (
-            WaitingInput { kind: Input },
-            SubagentStopped,
-            WaitingInput { kind: Input },
-        ),
+        (WaitingInput { kind: Input }, ActivityHeartbeat, Working),
+        (WaitingInput { kind: Input }, SubagentStarted, Working),
+        (WaitingInput { kind: Input }, SubagentStopped, Working),
         (
             WaitingInput { kind: Input },
             AttentionNeeded,
@@ -129,21 +117,9 @@ fn full_state_transition_matrix() {
         // From WAITING_INPUT(Error)
         (WaitingInput { kind: Error }, SessionStarted, Idle),
         (WaitingInput { kind: Error }, TaskStarted, Working),
-        (
-            WaitingInput { kind: Error },
-            ActivityHeartbeat,
-            WaitingInput { kind: Error },
-        ),
-        (
-            WaitingInput { kind: Error },
-            SubagentStarted,
-            WaitingInput { kind: Error },
-        ),
-        (
-            WaitingInput { kind: Error },
-            SubagentStopped,
-            WaitingInput { kind: Error },
-        ),
+        (WaitingInput { kind: Error }, ActivityHeartbeat, Working),
+        (WaitingInput { kind: Error }, SubagentStarted, Working),
+        (WaitingInput { kind: Error }, SubagentStopped, Working),
         (
             WaitingInput { kind: Error },
             AttentionNeeded,

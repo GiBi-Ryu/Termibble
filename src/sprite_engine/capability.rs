@@ -1,4 +1,4 @@
-use crate::cli::ColorMode;
+use crate::cli::{ColorMode, RendererMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorTier {
@@ -6,6 +6,29 @@ pub enum ColorTier {
     Ansi256,
     Ansi16,
     NoColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsProtocol {
+    Sixel,
+    Kitty,
+    Iterm2,
+    HalfBlock,
+}
+
+impl GraphicsProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sixel => "sixel",
+            Self::Kitty => "kitty",
+            Self::Iterm2 => "iterm2",
+            Self::HalfBlock => "halfblock",
+        }
+    }
+
+    pub const fn supports_graphics(self) -> bool {
+        !matches!(self, Self::HalfBlock)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,6 +48,7 @@ pub struct TerminalEnv {
     pub term_program: Option<String>,
     pub windows_terminal: bool,
     pub windows_vt_aware: bool,
+    pub kitty_window_id: bool,
 }
 
 impl TerminalEnv {
@@ -54,6 +78,7 @@ impl TerminalEnv {
         let term = normalized("TERM");
         let colorterm = normalized("COLORTERM");
         let term_program = normalized("TERM_PROGRAM");
+        let kitty_window_id = lookup("KITTY_WINDOW_ID").is_some_and(|value| !value.is_empty());
 
         let wt_session = lookup("WT_SESSION").is_some_and(|value| !value.is_empty());
         let conemu_ansi =
@@ -82,6 +107,7 @@ impl TerminalEnv {
             term_program,
             windows_terminal,
             windows_vt_aware,
+            kitty_window_id,
         }
     }
 }
@@ -111,6 +137,54 @@ pub fn detect_capabilities_with_env(
 pub fn detect_color_tier(color_override: ColorMode) -> ColorTier {
     let env = TerminalEnv::from_process();
     detect_color_tier_with_env(&env, color_override)
+}
+
+pub fn detect_graphics_protocol(mode: RendererMode) -> GraphicsProtocol {
+    let env = TerminalEnv::from_process();
+    detect_graphics_protocol_with_env(&env, mode)
+}
+
+pub fn detect_graphics_protocol_with_env(
+    env: &TerminalEnv,
+    mode: RendererMode,
+) -> GraphicsProtocol {
+    match mode {
+        RendererMode::HalfBlock => return GraphicsProtocol::HalfBlock,
+        RendererMode::Sixel => return GraphicsProtocol::Sixel,
+        RendererMode::Kitty => return GraphicsProtocol::Kitty,
+        RendererMode::Iterm2 => return GraphicsProtocol::Iterm2,
+        RendererMode::Auto => {}
+    }
+
+    if env.no_color || term_is_dumb(env) {
+        return GraphicsProtocol::HalfBlock;
+    }
+    let term = env.term.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let program = env
+        .term_program
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if env.kitty_window_id || term.contains("kitty") || program.contains("kitty") {
+        return GraphicsProtocol::Kitty;
+    }
+    if program.contains("ghostty") || term.contains("ghostty") {
+        return GraphicsProtocol::Kitty;
+    }
+    if program.contains("iterm") {
+        return GraphicsProtocol::Iterm2;
+    }
+    if env.windows_terminal
+        || term.contains("sixel")
+        || program.contains("wezterm")
+        || program.contains("mlterm")
+        || program.contains("foot")
+        || term.contains("foot")
+    {
+        return GraphicsProtocol::Sixel;
+    }
+    GraphicsProtocol::HalfBlock
 }
 
 pub fn detect_color_tier_with_env(env: &TerminalEnv, color_override: ColorMode) -> ColorTier {

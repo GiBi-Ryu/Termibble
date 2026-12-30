@@ -34,11 +34,28 @@ pub struct TerminalOptions {
 }
 
 static ACTIVE_MODE: Mutex<Option<TerminalMode>> = Mutex::new(None);
+static GRAPHICS_CLEANUP: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static SIGNAL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 pub fn stdout_is_terminal() -> bool {
     io::stdout().is_terminal()
+}
+
+/// Register the graphics-protocol teardown sequence for the current mascot
+/// placement. `restore_active_terminal` writes it before leaving the alternate
+/// screen, including from the panic hook.
+pub fn set_graphics_cleanup(sequence: Vec<u8>) {
+    if let Ok(mut cleanup) = GRAPHICS_CLEANUP.lock() {
+        *cleanup = sequence;
+    }
+}
+
+pub fn take_graphics_cleanup() -> Vec<u8> {
+    match GRAPHICS_CLEANUP.lock() {
+        Ok(mut cleanup) => std::mem::take(&mut *cleanup),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    }
 }
 
 /// Builds the deterministic terminal restoration byte sequence in the PRD's
@@ -57,12 +74,11 @@ pub fn restore_sequence(mode: &mut TerminalMode) -> Vec<u8> {
     }
     output.extend_from_slice(RESET_SCROLL_MARGINS.as_bytes());
     output.extend_from_slice(RESET_SGR.as_bytes());
-    if mode.mouse_capture {
-        output.extend_from_slice(DISABLE_MOUSE_CAPTURE.as_bytes());
-    }
-    if mode.bracketed_paste {
-        output.extend_from_slice(DISABLE_BRACKETED_PASTE.as_bytes());
-    }
+    // Always disarm mouse capture and bracketed paste on teardown, even if the
+    // tracked mode flag was already cleared, so a crash/signal/early return can
+    // never leave the host terminal stuck in an alternate input mode.
+    output.extend_from_slice(DISABLE_MOUSE_CAPTURE.as_bytes());
+    output.extend_from_slice(DISABLE_BRACKETED_PASTE.as_bytes());
     if mode.synchronized_output {
         output.extend_from_slice(DISABLE_SYNCHRONIZED_OUTPUT.as_bytes());
     }
@@ -108,6 +124,7 @@ impl TerminalGuard {
         install_panic_hook_once();
         install_signal_handlers_once();
         SIGNAL_REQUESTED.store(false, Ordering::SeqCst);
+        let _ = take_graphics_cleanup();
 
         let mut mode = TerminalMode {
             alternate_screen: true,
@@ -171,13 +188,22 @@ pub fn restore_active_terminal() {
         Ok(mut guard) => guard.take(),
         Err(poisoned) => poisoned.into_inner().take(),
     };
+    let graphics_cleanup = take_graphics_cleanup();
     let Some(mut mode) = mode else {
+        if !graphics_cleanup.is_empty() {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(&graphics_cleanup);
+            let _ = stdout.flush();
+        }
         return;
     };
     let raw_mode = mode.raw_mode;
     let bytes = restore_sequence(&mut mode);
     {
         let mut stdout = io::stdout().lock();
+        if !graphics_cleanup.is_empty() {
+            let _ = stdout.write_all(&graphics_cleanup);
+        }
         let _ = stdout.write_all(&bytes);
         let _ = stdout.flush();
     }

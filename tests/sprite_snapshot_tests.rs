@@ -5,15 +5,19 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 
 use termibble::anim_scheduler::animation_spec;
-use termibble::cli::ColorMode;
+use termibble::cli::{ColorMode, RendererMode};
 use termibble::core_state::{AlertKind, PetState};
 use termibble::sprite_engine::capability::{
-    ColorTier, HostPlatform, TerminalEnv, detect_capabilities_with_env, detect_color_tier_with_env,
+    ColorTier, GraphicsProtocol, HostPlatform, TerminalEnv, detect_capabilities_with_env,
+    detect_color_tier_with_env, detect_graphics_protocol_with_env,
 };
 use termibble::sprite_engine::frames::{
-    COMPACT_PIXEL_HEIGHT, COMPACT_PIXEL_WIDTH, MINIMAL_CELL_WIDTH, STANDARD_PIXEL_HEIGHT,
-    STANDARD_PIXEL_WIDTH, SpriteTier, TokenGrid, compact_grid, frame, frame_count, minimal_badge,
-    select_tier, standard_grid,
+    COMPACT_PIXEL_HEIGHT, COMPACT_PIXEL_WIDTH, MINIMAL_CELL_WIDTH, NATIVE_PIXEL_HEIGHT,
+    NATIVE_PIXEL_WIDTH, STANDARD_PIXEL_HEIGHT, STANDARD_PIXEL_WIDTH, SpriteTier, TokenGrid,
+    compact_grid, frame, frame_count, minimal_badge, native_grid, select_tier, standard_grid,
+};
+use termibble::sprite_engine::graphics::{
+    CellPixels, base64_encode, choose_graphics_placement, encode_iterm2, encode_kitty, encode_sixel,
 };
 use termibble::sprite_engine::palette::PixelToken;
 use termibble::sprite_engine::{EmberSprite, pack_pixel_pair};
@@ -1058,4 +1062,416 @@ fn core_state_remains_free_of_ratatui_crossterm_tokio_and_io_dependencies() {
             );
         }
     }
+}
+
+#[test]
+fn native_baked_frames_preserve_exact_1px_art_and_bottom_baseline() {
+    assert_eq!((NATIVE_PIXEL_WIDTH, NATIVE_PIXEL_HEIGHT), (53, 41));
+
+    let expected_golden: &[(PetState, [usize; 6])] = &[
+        (PetState::Idle, [0, 0, 14, 18, 0, 0]),
+        (PetState::Working, [0, 0, 0, 0, 0, 0]),
+        (PetState::Completed, [10, 10, 10, 11, 0, 0]),
+        (
+            PetState::WaitingInput {
+                kind: AlertKind::Input,
+            },
+            [13, 13, 13, 13, 0, 0],
+        ),
+        (
+            PetState::WaitingInput {
+                kind: AlertKind::Error,
+            },
+            [13, 13, 13, 13, 0, 0],
+        ),
+    ];
+
+    for (state, golden_counts) in expected_golden {
+        let frames = frame_count(*state);
+        for (frame_index, expected_golden_count) in golden_counts.iter().enumerate().take(frames) {
+            let grid = native_grid(*state, frame_index).expect("native frame");
+            assert_eq!((grid.width(), grid.height()), (53, 41));
+
+            let mut orange = 0_usize;
+            let mut cream = 0_usize;
+            let mut charcoal = 0_usize;
+            let mut golden = 0_usize;
+            for y in 0..41 {
+                for x in 0..53 {
+                    match grid.get(x, y) {
+                        PixelToken::Orange => orange += 1,
+                        PixelToken::Cream => cream += 1,
+                        PixelToken::Charcoal => charcoal += 1,
+                        PixelToken::Golden => golden += 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                orange >= 300,
+                "native orange lost for {state:?} {frame_index}"
+            );
+            assert!(
+                cream >= 100,
+                "native cream lost for {state:?} {frame_index}"
+            );
+            assert!(
+                charcoal >= 240,
+                "native 1-px outlines lost for {state:?} {frame_index}"
+            );
+            assert!(
+                glint_like_count(&grid) >= 20,
+                "native eye glints lost for {state:?} {frame_index}"
+            );
+            assert_eq!(
+                golden, *expected_golden_count,
+                "native amber Z/?/sparkle pixels changed for {state:?} frame {frame_index}"
+            );
+
+            let (_, _, min_y, max_y, art_width) = token_bounds(&grid);
+            let expected_bottom = if *state == PetState::Working && frame_index == 4 {
+                39
+            } else {
+                40
+            };
+            assert_eq!(
+                max_y, expected_bottom,
+                "native baseline/bounce mismatch for {state:?} frame {frame_index}"
+            );
+            assert!(min_y < max_y);
+            assert!(art_width * 10 >= 53 * 6);
+        }
+    }
+
+    let input = PetState::WaitingInput {
+        kind: AlertKind::Input,
+    };
+    let error = PetState::WaitingInput {
+        kind: AlertKind::Error,
+    };
+    for frame_index in 0..frame_count(input) {
+        assert_eq!(
+            native_grid(input, frame_index),
+            native_grid(error, frame_index),
+            "ERROR must share WAITING_INPUT native frames"
+        );
+    }
+}
+
+#[test]
+fn graphics_protocol_detection_respects_environment_and_forced_renderer() {
+    let windows_terminal = env_from(&[("WT_SESSION", "wt-1")], HostPlatform::Windows);
+    assert_eq!(
+        detect_graphics_protocol_with_env(&windows_terminal, RendererMode::Auto),
+        GraphicsProtocol::Sixel
+    );
+    assert_eq!(
+        detect_graphics_protocol_with_env(&windows_terminal, RendererMode::Kitty),
+        GraphicsProtocol::Kitty
+    );
+    assert_eq!(
+        detect_graphics_protocol_with_env(&windows_terminal, RendererMode::Iterm2),
+        GraphicsProtocol::Iterm2
+    );
+    assert_eq!(
+        detect_graphics_protocol_with_env(&windows_terminal, RendererMode::HalfBlock),
+        GraphicsProtocol::HalfBlock
+    );
+
+    let kitty = env_from(&[("TERM", "xterm-kitty")], HostPlatform::Unix);
+    assert_eq!(
+        detect_graphics_protocol_with_env(&kitty, RendererMode::Auto),
+        GraphicsProtocol::Kitty
+    );
+    let iterm = env_from(&[("TERM_PROGRAM", "iTerm.app")], HostPlatform::Unix);
+    assert_eq!(
+        detect_graphics_protocol_with_env(&iterm, RendererMode::Auto),
+        GraphicsProtocol::Iterm2
+    );
+    let wezterm = env_from(&[("TERM_PROGRAM", "WezTerm")], HostPlatform::Unix);
+    assert_eq!(
+        detect_graphics_protocol_with_env(&wezterm, RendererMode::Auto),
+        GraphicsProtocol::Sixel
+    );
+
+    let no_color = env_from(
+        &[("NO_COLOR", "1"), ("WT_SESSION", "wt-1")],
+        HostPlatform::Windows,
+    );
+    assert_eq!(
+        detect_graphics_protocol_with_env(&no_color, RendererMode::Auto),
+        GraphicsProtocol::HalfBlock
+    );
+    let dumb = env_from(&[("TERM", "dumb")], HostPlatform::Unix);
+    assert_eq!(
+        detect_graphics_protocol_with_env(&dumb, RendererMode::Auto),
+        GraphicsProtocol::HalfBlock
+    );
+    let plain = env_from(&[("TERM", "xterm")], HostPlatform::Unix);
+    assert_eq!(
+        detect_graphics_protocol_with_env(&plain, RendererMode::Auto),
+        GraphicsProtocol::HalfBlock
+    );
+    assert_eq!(
+        detect_graphics_protocol_with_env(&no_color, RendererMode::Sixel),
+        GraphicsProtocol::Sixel,
+        "explicit --renderer sixel must remain forceable for live testing"
+    );
+}
+
+#[test]
+fn sixel_encoder_emits_valid_dcs_with_integer_nearest_neighbor_raster() {
+    let grid = native_grid(PetState::Idle, 0).expect("idle native frame");
+    let sixel = encode_sixel(&grid, 3);
+    assert!(sixel.starts_with(b"\x1bP0;1;0q"));
+    assert!(sixel.ends_with(b"\x1b\\"));
+    assert!(
+        sixel
+            .windows(b"\"1;1;159;123".len())
+            .any(|window| window == b"\"1;1;159;123"),
+        "sixel raster dimensions must be 53*3 x 41*3"
+    );
+    assert!(sixel.windows(5).any(|window| window == b"#1;2;"));
+    assert!(sixel.windows(5).any(|window| window == b"#5;2;"));
+    assert!(sixel.iter().all(|byte| byte.is_ascii()));
+    assert!(sixel.len() > 1024);
+    assert!(sixel.contains(&b'?'));
+
+    let scale_one = encode_sixel(&grid, 1);
+    assert!(scale_one.windows(10).any(|window| window == b"\"1;1;53;41"));
+    assert!(encode_sixel(&TokenGrid::empty(0, 0), 2).is_empty());
+}
+
+#[test]
+fn kitty_and_iterm2_encoders_emit_valid_graphics_protocol_frames() {
+    let grid = native_grid(PetState::Completed, 0).expect("completed native frame");
+
+    let kitty = encode_kitty(&grid, 2, 7001);
+    assert!(kitty.starts_with(b"\x1b_G"));
+    assert!(kitty.ends_with(b"\x1b\\"));
+    assert!(
+        kitty
+            .windows(b"a=T,f=32,s=106,v=82,i=7001".len())
+            .any(|window| window == b"a=T,f=32,s=106,v=82,i=7001")
+    );
+    assert!(
+        kitty
+            .windows(2)
+            .filter(|window| *window == b"\x1b_")
+            .count()
+            > 1
+    );
+    assert!(encode_kitty(&TokenGrid::empty(0, 0), 2, 1).is_empty());
+
+    let iterm = encode_iterm2(&grid, 2);
+    assert!(iterm.starts_with(b"\x1b]1337;File=inline=1;"));
+    assert!(
+        iterm
+            .windows(b"width=106px;height=82px".len())
+            .any(|window| window == b"width=106px;height=82px")
+    );
+    assert!(iterm.contains(&b'i'));
+    assert!(
+        iterm
+            .windows(b"iVBORw0KGgo".len())
+            .any(|window| window == b"iVBORw0KGgo"),
+        "iTerm2 payload must contain a base64 PNG signature"
+    );
+    assert_eq!(iterm.last().copied(), Some(0x07));
+    assert!(encode_iterm2(&TokenGrid::empty(0, 0), 2).is_empty());
+
+    assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    assert_eq!(base64_encode(b"Man"), "TWFu");
+    assert_eq!(base64_encode(b""), "");
+}
+
+#[test]
+fn graphics_placement_uses_integer_scale_and_fits_compact_dock() {
+    let cell = CellPixels {
+        width: 8,
+        height: 16,
+    };
+    let standard = choose_graphics_placement(
+        Rect::new(74, 12, 26, 12),
+        NATIVE_PIXEL_WIDTH,
+        NATIVE_PIXEL_HEIGHT,
+        cell,
+    )
+    .expect("standard placement");
+    assert_eq!(standard.scale, 3);
+    assert_eq!((standard.pixel_width, standard.pixel_height), (159, 123));
+    assert_eq!(standard.cells, (20, 8));
+    assert_eq!(standard.origin, (77, 16));
+
+    let compact = choose_graphics_placement(
+        Rect::new(84, 16, 16, 8),
+        NATIVE_PIXEL_WIDTH,
+        NATIVE_PIXEL_HEIGHT,
+        cell,
+    )
+    .expect("compact placement");
+    assert_eq!(compact.scale, 2);
+    assert_eq!((compact.pixel_width, compact.pixel_height), (106, 82));
+    assert_eq!(compact.cells, (14, 6));
+    assert!(compact.origin.0 >= 84);
+    assert_eq!(compact.origin.1 + compact.cells.1, 24);
+
+    let small = choose_graphics_placement(
+        Rect::new(0, 0, 10, 4),
+        NATIVE_PIXEL_WIDTH,
+        NATIVE_PIXEL_HEIGHT,
+        cell,
+    )
+    .expect("scale-1 placement");
+    assert_eq!(small.scale, 1);
+    assert!(small.cells.0 <= 10 && small.cells.1 <= 4);
+    assert!(
+        choose_graphics_placement(
+            Rect::new(0, 0, 4, 2),
+            NATIVE_PIXEL_WIDTH,
+            NATIVE_PIXEL_HEIGHT,
+            cell
+        )
+        .is_none()
+    );
+}
+
+fn parse_decimal(bytes: &[u8], index: &mut usize) -> u32 {
+    let start = *index;
+    while *index < bytes.len() && bytes[*index].is_ascii_digit() {
+        *index += 1;
+    }
+    std::str::from_utf8(&bytes[start..*index])
+        .expect("digits are ASCII")
+        .parse()
+        .expect("valid decimal")
+}
+
+fn sixel_round_to_u8(value: u32) -> u8 {
+    u8::try_from((value * 255 + 50) / 100).expect("0..=255")
+}
+
+#[test]
+fn sixel_dcs_decodes_back_to_exact_nearest_neighbor_pixels() {
+    let grid = native_grid(
+        PetState::WaitingInput {
+            kind: AlertKind::Input,
+        },
+        0,
+    )
+    .expect("waiting native frame");
+    let scale = 2_u32;
+    let width = grid.width() * scale as usize;
+    let height = grid.height() * scale as usize;
+    let sixel = encode_sixel(&grid, scale);
+    assert!(sixel.starts_with(b"\x1bP0;1;0q"));
+    assert!(sixel.ends_with(b"\x1b\\"));
+    let data = &sixel[8..sixel.len() - 2];
+
+    let mut palette: [Option<(u8, u8, u8)>; 9] = [None; 9];
+    let mut pixels: Vec<Option<(u8, u8, u8)>> = vec![None; width * height];
+    let mut color = 0_usize;
+    let mut cursor_x = 0_usize;
+    let mut band = 0_usize;
+    let mut index = 0_usize;
+    while index < data.len() {
+        match data[index] {
+            b'"' => {
+                index += 1;
+                while index < data.len() && (data[index].is_ascii_digit() || data[index] == b';') {
+                    index += 1;
+                }
+            }
+            b'#' => {
+                index += 1;
+                let register = parse_decimal(data, &mut index) as usize;
+                if index < data.len() && data[index] == b';' {
+                    index += 1;
+                    assert_eq!(parse_decimal(data, &mut index), 2);
+                    assert_eq!(data[index], b';');
+                    index += 1;
+                    let red = parse_decimal(data, &mut index);
+                    assert_eq!(data[index], b';');
+                    index += 1;
+                    let green = parse_decimal(data, &mut index);
+                    assert_eq!(data[index], b';');
+                    index += 1;
+                    let blue = parse_decimal(data, &mut index);
+                    palette[register] = Some((
+                        sixel_round_to_u8(red),
+                        sixel_round_to_u8(green),
+                        sixel_round_to_u8(blue),
+                    ));
+                } else {
+                    color = register;
+                }
+            }
+            b'$' => {
+                cursor_x = 0;
+                index += 1;
+            }
+            b'-' => {
+                band += 1;
+                cursor_x = 0;
+                index += 1;
+            }
+            b'!' => {
+                index += 1;
+                let count = parse_decimal(data, &mut index) as usize;
+                let sixel_char = data[index];
+                index += 1;
+                for _ in 0..count {
+                    let bits = sixel_char - 63;
+                    for bit in 0..6 {
+                        let y = band * 6 + bit;
+                        if y < height && bits & (1 << bit) != 0 {
+                            pixels[y * width + cursor_x] = palette[color];
+                        }
+                    }
+                    cursor_x += 1;
+                }
+            }
+            sixel_char @ 63..=126 => {
+                let bits = sixel_char - 63;
+                for bit in 0..6 {
+                    let y = band * 6 + bit;
+                    if y < height && bits & (1 << bit) != 0 {
+                        pixels[y * width + cursor_x] = palette[color];
+                    }
+                }
+                cursor_x += 1;
+                index += 1;
+            }
+            other => panic!("unexpected byte {other} in Sixel payload"),
+        }
+    }
+
+    let mut mismatches = 0_usize;
+    for y in 0..height {
+        for x in 0..width {
+            let expected = grid.get(x / scale as usize, y / scale as usize).rgb();
+            let actual = pixels[y * width + x];
+            match (expected, actual) {
+                (None, None) => {}
+                (Some(rgb), Some(decoded)) => {
+                    for (expected_channel, actual_channel) in [rgb.0, rgb.1, rgb.2]
+                        .into_iter()
+                        .zip([decoded.0, decoded.1, decoded.2])
+                    {
+                        assert!(
+                            expected_channel.abs_diff(actual_channel) <= 4,
+                            "pixel mismatch at ({x},{y}): expected {rgb:?}, got {decoded:?} (mismatches so far {mismatches})"
+                        );
+                    }
+                }
+                (expected, actual) => {
+                    mismatches += 1;
+                    if mismatches <= 8 {
+                        eprintln!("mismatch at ({x},{y}): {expected:?} vs {actual:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "Sixel decode mismatches: {mismatches}");
 }

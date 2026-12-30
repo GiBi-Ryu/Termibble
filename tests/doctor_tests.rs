@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use termibble::cli::ColorMode;
+use termibble::cli::{ColorMode, RendererMode};
 use termibble::doctor::{
     CheckStatus, DOCTOR_REPORT_VERSION, DoctorEnvironment, DoctorReport, find_executable,
     render_human, render_json, run_doctor,
@@ -130,7 +130,15 @@ fn healthy_fixture(label: &str) -> Fixture {
     .expect("gemini settings");
     fs::write(
         home_dir.join(".codex").join("hooks.json"),
-        r#"{"hooks":{"SessionStart":[{"name":"termibble-ember","type":"command","command":"termibble emit --agent codex"}]}}"#,
+        r#"{
+          "hooks": {
+            "SessionStart": [{"hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "UserPromptSubmit": [{"hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "PreToolUse": [{"matcher":"*","hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "Stop": [{"hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "PermissionRequest": [{"matcher":"*","hooks":[{"type":"command","command":"termibble emit --agent codex"}]}]
+          }
+        }"#,
     )
     .expect("codex hooks");
 
@@ -141,6 +149,12 @@ fn healthy_fixture(label: &str) -> Fixture {
     fs::create_dir_all(&agents_dir).expect("agents dir");
     create_dummy_executable(&agents_dir, "codex");
     create_dummy_executable(&agents_dir, "gemini");
+    create_dummy_executable(&agents_dir, "termibble");
+    let termibble_exe = if host_platform() == HostPlatform::Windows {
+        agents_dir.join("termibble.exe")
+    } else {
+        agents_dir.join("termibble")
+    };
 
     let selftest_temp = root.path().join("selftest-temp");
     fs::create_dir_all(&selftest_temp).expect("selftest temp dir");
@@ -157,10 +171,12 @@ fn healthy_fixture(label: &str) -> Fixture {
         terminal_env: healthy_terminal_env(),
         utf8_locale: Some(true),
         color_mode: ColorMode::Auto,
+        renderer_mode: RendererMode::Auto,
         force_compact: false,
         sessions_root: runtime_dir.clone(),
         home_dir: Some(home_dir.clone()),
         project_dir: Some(project_dir.clone()),
+        current_exe: Some(termibble_exe),
         path_env: Some(agents_dir.to_string_lossy().into_owned()),
         pathext,
         selftest_temp_root: Some(selftest_temp.clone()),
@@ -217,6 +233,7 @@ fn healthy_environment_passes_all_checks_and_cleans_self_test_artifacts() {
         "ipc.selftest",
         "agent.codex",
         "agent.gemini",
+        "binary.path",
         "hooks.gemini",
         "hooks.codex",
     ] {
@@ -243,8 +260,10 @@ fn healthy_environment_passes_all_checks_and_cleans_self_test_artifacts() {
 
     let human = render_human(&report);
     assert!(human.contains("[PASS]"));
-    assert!(human.contains("Summary: 14 passed, 0 warnings, 0 failed"));
+    assert!(human.contains("Summary: 15 passed, 0 warnings, 0 failed"));
     assert!(human.contains("Result: OK"));
+    assert!(human.contains("graphics renderer: sixel"));
+    assert!(human.contains("native 1:1 grid 53x41"));
     assert!(!human.contains('\u{1b}'));
 
     let json = render_json(&report).expect("render JSON");
@@ -252,7 +271,7 @@ fn healthy_environment_passes_all_checks_and_cleans_self_test_artifacts() {
     assert_eq!(parsed["version"], 1);
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["summary"]["fail"], 0);
-    assert_eq!(parsed["checks"].as_array().expect("checks array").len(), 14);
+    assert_eq!(parsed["checks"].as_array().expect("checks array").len(), 15);
     assert_eq!(render_json(&report).expect("render again"), json);
 }
 
@@ -394,6 +413,110 @@ fn doctor_detects_no_color_and_compact_terminal_tiers() {
     }
 }
 
+#[test]
+fn doctor_reports_detected_graphics_protocol_and_native_sprite_dimensions() {
+    let fixture = healthy_fixture("graphics");
+    let cases: [(&[(&str, &str)], &str); 5] = [
+        (
+            &[("WT_SESSION", "wt-1"), ("COLORTERM", "truecolor")],
+            "sixel",
+        ),
+        (
+            &[("TERM", "xterm-kitty"), ("COLORTERM", "truecolor")],
+            "kitty",
+        ),
+        (
+            &[("TERM_PROGRAM", "iTerm.app"), ("COLORTERM", "truecolor")],
+            "iterm2",
+        ),
+        (&[("NO_COLOR", "1"), ("WT_SESSION", "wt-1")], "halfblock"),
+        (
+            &[("TERM", "xterm"), ("COLORTERM", "truecolor")],
+            "halfblock",
+        ),
+    ];
+    for (pairs, expected) in cases {
+        let mut env = fixture.env.clone();
+        env.terminal_env = TerminalEnv::from_lookup(
+            |key| {
+                pairs
+                    .iter()
+                    .find(|(candidate, _)| *candidate == key)
+                    .map(|(_, value)| (*value).to_owned())
+            },
+            host_platform(),
+        );
+        env.renderer_mode = RendererMode::Auto;
+        let report = run_doctor(&env);
+        let color = report.check("terminal.color").expect("color check");
+        assert!(
+            color
+                .message
+                .contains(&format!("graphics renderer: {expected}")),
+            "expected {expected}, got {}",
+            color.message
+        );
+        let sprites = report.check("sprite.integrity").expect("sprite check");
+        assert!(sprites.message.contains("native 1:1 grid 53x41"));
+    }
+
+    let mut forced = fixture.env.clone();
+    forced.terminal_env = TerminalEnv::from_lookup(
+        |key| (key == "NO_COLOR").then(|| "1".to_owned()),
+        host_platform(),
+    );
+    forced.renderer_mode = RendererMode::Sixel;
+    let report = run_doctor(&forced);
+    assert!(
+        report
+            .check("terminal.color")
+            .expect("color")
+            .message
+            .contains("graphics renderer: sixel")
+    );
+}
+
+#[test]
+fn doctor_flags_incomplete_codex_hooks_and_stale_path_binary_with_exact_hints() {
+    let fixture = healthy_fixture("codex-hooks-incomplete");
+    fs::write(
+        fixture.home_dir.join(".codex").join("hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"termibble emit --agent codex"}]}]}}"#,
+    )
+    .expect("incomplete hooks");
+    let mut env = fixture.env.clone();
+    env.current_exe = Some(fixture.agents_dir.join("other-termibble.exe"));
+    let report = run_doctor(&env);
+    let hooks = report.check("hooks.codex").expect("hooks check");
+    assert_eq!(hooks.status, CheckStatus::Warn);
+    assert!(hooks.message.contains("missing"));
+    assert!(hooks.message.contains("UserPromptSubmit"));
+    assert!(hooks.message.contains("Stop"));
+    assert!(hooks.message.contains("PermissionRequest"));
+    assert!(
+        hooks
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("non-destructively"))
+    );
+    let binary = report.check("binary.path").expect("binary check");
+    assert_eq!(binary.status, CheckStatus::Warn);
+    assert!(
+        binary
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("cargo install --path . --force"))
+    );
+
+    let mut missing_path_env = fixture.env.clone();
+    missing_path_env.path_env = Some(fixture.project_dir.to_string_lossy().into_owned());
+    let report = run_doctor(&missing_path_env);
+    let binary = report.check("binary.path").expect("binary check");
+    assert_eq!(binary.status, CheckStatus::Warn);
+    assert!(binary.message.contains("not found on PATH"));
+    assert_eq!(report.exit_code(), 0, "missing PATH binary is a warning");
+}
+
 #[cfg(unix)]
 #[test]
 fn broad_runtime_directory_permissions_warn_but_do_not_block() {
@@ -424,7 +547,16 @@ fn doctor_output_never_leaks_config_contents_env_secrets_or_path_secrets() {
     .expect("gemini secret fixture");
     fs::write(
         fixture.home_dir.join(".codex").join("hooks.json"),
-        r#"{"hooks":{"SessionStart":[{"name":"termibble-ember","type":"command","command":"termibble emit --agent codex"}]},"token":"Bearer sk-FAKE-SECRET-123"}"#,
+        r#"{
+          "hooks": {
+            "SessionStart": [{"hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "UserPromptSubmit": [{"hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "PreToolUse": [{"matcher":"*","hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "Stop": [{"hooks":[{"type":"command","command":"termibble emit --agent codex"}]}],
+            "PermissionRequest": [{"matcher":"*","hooks":[{"type":"command","command":"termibble emit --agent codex"}]}]
+          },
+          "token":"Bearer sk-FAKE-SECRET-123"
+        }"#,
     )
     .expect("codex secret fixture");
 
@@ -665,6 +797,7 @@ fn doctor_report_is_serializable_and_deterministic_across_runs() {
             "ipc.selftest",
             "agent.codex",
             "agent.gemini",
+            "binary.path",
             "hooks.gemini",
             "hooks.codex",
         ]

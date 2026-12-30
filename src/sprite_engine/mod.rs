@@ -1,5 +1,6 @@
 pub mod capability;
 pub mod frames;
+pub mod graphics;
 pub mod palette;
 
 use ratatui::buffer::Buffer;
@@ -9,13 +10,14 @@ use ratatui::widgets::Widget;
 
 use crate::core_state::PetState;
 pub use capability::{
-    ColorTier, HostPlatform, TerminalCapabilities, TerminalEnv, detect_capabilities,
-    detect_capabilities_with_env, detect_color_tier, detect_color_tier_with_env,
+    ColorTier, GraphicsProtocol, HostPlatform, TerminalCapabilities, TerminalEnv,
+    detect_capabilities, detect_capabilities_with_env, detect_color_tier,
+    detect_color_tier_with_env, detect_graphics_protocol, detect_graphics_protocol_with_env,
     supports_synchronized_output_with_env,
 };
 pub use frames::{
     EmberFrame, FrameError, SpriteTier, TokenGrid, compact_grid, frame, frame_count, frames_for,
-    minimal_badge, select_tier, standard_grid,
+    minimal_badge, native_grid, select_tier, standard_grid,
 };
 pub use palette::PixelToken;
 
