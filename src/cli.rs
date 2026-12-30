@@ -63,6 +63,12 @@ pub enum Command {
     Run {
         #[arg(value_enum, default_value_t = RunAgent::Codex)]
         agent: RunAgent,
+        /// Claim a specific Termibble runtime session id.
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Override the sessions root directory used for endpoint discovery.
+        #[arg(long = "runtime-dir", value_name = "DIR")]
+        runtime_dir: Option<PathBuf>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -70,6 +76,12 @@ pub enum Command {
     Watch {
         #[arg(long, value_enum, default_value_t = WatchAgent::Any)]
         agent: WatchAgent,
+        /// Claim a specific Termibble runtime session id.
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+        /// Override the sessions root directory used for endpoint discovery.
+        #[arg(long = "runtime-dir", value_name = "DIR")]
+        runtime_dir: Option<PathBuf>,
     },
     /// Normalize a hook payload from stdin and forward it over IPC.
     Emit {
@@ -466,6 +478,57 @@ mod tests {
                 ..
             }
         ));
+
+        let run_with_session = ParsedCli::try_parse_from([
+            "termibble",
+            "run",
+            "--session",
+            "run-session",
+            "--runtime-dir",
+            "C:\\tmp\\termibble",
+            "codex",
+            "--model",
+            "test",
+        ])
+        .expect("valid run with session overrides");
+        match run_with_session.cli.command {
+            Command::Run {
+                agent,
+                session,
+                runtime_dir,
+                args,
+            } => {
+                assert_eq!(agent, RunAgent::Codex);
+                assert_eq!(session.as_deref(), Some("run-session"));
+                assert_eq!(runtime_dir, Some(PathBuf::from("C:\\tmp\\termibble")));
+                assert_eq!(args, vec!["--model".to_owned(), "test".to_owned()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let watch = ParsedCli::try_parse_from([
+            "termibble",
+            "watch",
+            "--agent",
+            "gemini",
+            "--session",
+            "watch-session",
+            "--runtime-dir",
+            "watch-root",
+        ])
+        .expect("valid watch with session overrides");
+        match watch.cli.command {
+            Command::Watch {
+                agent,
+                session,
+                runtime_dir,
+            } => {
+                assert_eq!(agent, WatchAgent::Gemini);
+                assert_eq!(session.as_deref(), Some("watch-session"));
+                assert_eq!(runtime_dir, Some(PathBuf::from("watch-root")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let emit =
             ParsedCli::try_parse_from(["termibble", "emit", "--agent", "gemini"]).expect("valid");

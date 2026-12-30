@@ -944,6 +944,7 @@ fn run_cli(
         .args(args)
         .env("TERMIBBLE_RUNTIME_DIR", runtime_root)
         .env_remove("TERMIBBLE_DEBUG")
+        .env_remove("TERMIBBLE_SESSION")
         .env_remove("TERMIBBLE_EMIT_STDOUT")
         .env_remove("GEMINI_SESSION_ID")
         .env_remove("CODEX_SESSION_ID")

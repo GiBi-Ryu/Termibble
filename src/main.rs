@@ -6,11 +6,10 @@ use termibble::agent_adapters::{
     AgentSelection, EmitTranslation, HookEnv, IgnoreReason, translate_emit_payload,
 };
 use termibble::cli::{
-    AgentArg, AlertArg, Command, EventArg, IpcMode, ParsedCli, ResolvedConfig, StateArg,
-    StdoutMode, load_config_file,
+    AgentArg, AlertArg, Command, EventArg, IpcMode, ParsedCli, ResolvedConfig, RunAgent, StateArg,
+    StdoutMode, WatchAgent, load_config_file,
 };
 use termibble::core_state::{AgentSource, AlertKind};
-use termibble::ipc_bus::EmitOutcome;
 use termibble::ipc_bus::TransportMode;
 use termibble::ipc_bus::emit::{
     EmitOptions, MAX_HOOK_STDIN_BYTES, build_direct_event, debug_enabled_from_env, emit_event,
@@ -18,6 +17,12 @@ use termibble::ipc_bus::emit::{
 };
 use termibble::ipc_bus::protocol::{IpcError, validate_event, validate_session_id};
 use termibble::ipc_bus::session::now_unix_ms;
+use termibble::ipc_bus::{EmitOutcome, SessionAgent};
+use termibble::sprite_engine::detect_capabilities;
+use termibble::tui_shell::{
+    RunRuntime, TuiRuntimeOptions, TuiSessionConfig, WatchRuntime, run_codex_tui, run_watch_tui,
+    stdout_is_terminal,
+};
 
 fn main() {
     let exit_code = match run() {
@@ -53,6 +58,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             stdout,
         } => {
             let stdout_mode = stdout.or_else(StdoutMode::from_env).unwrap_or_default();
+            let session = session.or_else(|| env_value("TERMIBBLE_SESSION"));
             let report = emit_command(
                 agent,
                 session,
@@ -89,8 +95,107 @@ fn run() -> Result<i32, Box<dyn Error>> {
             let _ = report.result;
             Ok(0)
         }
-        _ => Ok(0),
+        Command::Watch {
+            agent,
+            session,
+            runtime_dir,
+        } => run_watch_command(agent, session, runtime_dir, &resolved),
+        Command::Run {
+            agent,
+            session,
+            runtime_dir,
+            args,
+        } => run_codex_command(agent, session, runtime_dir, args, &resolved),
+        Command::Doctor => Ok(0),
     }
+}
+
+fn run_watch_command(
+    agent: WatchAgent,
+    session: Option<String>,
+    runtime_dir: Option<PathBuf>,
+    resolved: &ResolvedConfig,
+) -> Result<i32, Box<dyn Error>> {
+    if !stdout_is_terminal() {
+        eprintln!("termibble watch requires an interactive terminal (TTY)");
+        return Ok(1);
+    }
+    let capabilities = detect_capabilities(resolved.color);
+    let options = TuiRuntimeOptions {
+        mouse_capture: false,
+        bracketed_paste: false,
+        synchronized_output: capabilities.synchronized_output,
+        ..TuiRuntimeOptions::default()
+    };
+    let config = session_config(
+        session,
+        runtime_dir,
+        resolved,
+        watch_agent_to_session(agent),
+    );
+    let mut runtime = WatchRuntime::start(config, options)?;
+    let exit_code = run_watch_tui(&mut runtime, options)?;
+    runtime.shutdown();
+    Ok(exit_code)
+}
+
+fn run_codex_command(
+    agent: RunAgent,
+    session: Option<String>,
+    runtime_dir: Option<PathBuf>,
+    args: Vec<String>,
+    resolved: &ResolvedConfig,
+) -> Result<i32, Box<dyn Error>> {
+    match agent {
+        RunAgent::Codex => {}
+    }
+    if !stdout_is_terminal() {
+        eprintln!("termibble run requires an interactive terminal (TTY)");
+        return Ok(1);
+    }
+    let capabilities = detect_capabilities(resolved.color);
+    let options = TuiRuntimeOptions {
+        mouse_capture: true,
+        bracketed_paste: true,
+        synchronized_output: capabilities.synchronized_output,
+        ..TuiRuntimeOptions::default()
+    };
+    let config = session_config(session, runtime_dir, resolved, SessionAgent::Codex);
+    let cwd = std::env::current_dir().ok();
+    let mut runtime = RunRuntime::start_default(config, cwd.as_deref(), &args, options)?;
+    let exit_code = run_codex_tui(&mut runtime, options)?;
+    runtime.shutdown();
+    Ok(exit_code)
+}
+
+fn session_config(
+    session_id: Option<String>,
+    runtime_dir: Option<PathBuf>,
+    resolved: &ResolvedConfig,
+    agent: SessionAgent,
+) -> TuiSessionConfig {
+    TuiSessionConfig {
+        session_id,
+        runtime_dir,
+        transport: resolved.ipc.into(),
+        agent,
+        completion_duration_ms: resolved.completion_duration.saturating_mul(1_000),
+        color_mode: resolved.color,
+        force_compact: resolved.compact,
+        reduced_motion: resolved.reduced_motion,
+    }
+}
+
+fn watch_agent_to_session(agent: WatchAgent) -> SessionAgent {
+    match agent {
+        WatchAgent::Any => SessionAgent::Any,
+        WatchAgent::Codex => SessionAgent::Codex,
+        WatchAgent::Gemini => SessionAgent::Gemini,
+    }
+}
+
+fn env_value(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|value| !value.is_empty())
 }
 
 struct EmitReport {

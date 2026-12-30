@@ -20,6 +20,7 @@ use super::{DEFAULT_CODEX_SESSION_ID, HookEnv, has_error_indicator};
 
 pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_RPC_CHANNEL_CAPACITY: usize = 256;
+pub const DEFAULT_RPC_UI_CHANNEL_CAPACITY: usize = 256;
 pub const RPC_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const UNKNOWN_EXIT_CODE: i32 = i32::MIN;
 
@@ -310,6 +311,25 @@ impl RpcTranslation {
             Self::Ignored => None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodexRpcUiEvent {
+    TranscriptDelta {
+        stream: String,
+        text: String,
+    },
+    TranscriptLine(String),
+    ApprovalRequest {
+        request_id: Value,
+        method: String,
+        summary: String,
+    },
+    SessionIdChanged(String),
+    ChildExited {
+        code: Option<i32>,
+        success: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -706,6 +726,148 @@ fn extract_rpc_session_id(value: &Value) -> Option<String> {
     walk(value, 4)
 }
 
+fn collect_rpc_ui_events(message: &JsonRpcMessage) -> Vec<CodexRpcUiEvent> {
+    let mut events = Vec::new();
+    match message {
+        JsonRpcMessage::Request { id, method, params } => {
+            if is_approval_or_input_method(&canonical_method(method)) {
+                events.push(CodexRpcUiEvent::ApprovalRequest {
+                    request_id: id.clone(),
+                    method: method.clone(),
+                    summary: approval_summary(params.as_ref(), method),
+                });
+            }
+        }
+        JsonRpcMessage::Notification { method, params } => {
+            if let Some((stream, text)) = extract_transcript_delta(method, params.as_ref()) {
+                events.push(CodexRpcUiEvent::TranscriptDelta { stream, text });
+            }
+        }
+        JsonRpcMessage::Response { error, .. } => {
+            if let Some(error) = error {
+                events.push(CodexRpcUiEvent::TranscriptLine(format!(
+                    "[error] {}",
+                    sanitize_ui_text(&error.message, 200)
+                )));
+            }
+        }
+    }
+    events
+}
+
+fn approval_summary(params: Option<&Value>, method: &str) -> String {
+    const SUMMARY_KEYS: [&str; 7] = [
+        "reason",
+        "message",
+        "command",
+        "prompt",
+        "description",
+        "title",
+        "question",
+    ];
+    let found = params.and_then(|value| {
+        find_first_string(value, &SUMMARY_KEYS).or_else(|| {
+            value
+                .get("item")
+                .and_then(|item| find_first_string(item, &SUMMARY_KEYS))
+        })
+    });
+    match found {
+        Some(text) => sanitize_ui_text(&text, 200),
+        None => sanitize_ui_text(method, 200),
+    }
+}
+
+fn extract_transcript_delta(method: &str, params: Option<&Value>) -> Option<(String, String)> {
+    let canonical = canonical_method(method);
+    let content_bearing = [
+        "delta",
+        "chunk",
+        "output",
+        "diff",
+        "message",
+        "reasoning",
+        "response",
+        "itemstarted",
+        "itemcompleted",
+        "toolcall",
+        "commandexecution",
+        "filechange",
+        "exec",
+    ]
+    .iter()
+    .any(|needle| canonical.contains(needle));
+    if !content_bearing {
+        return None;
+    }
+    const TEXT_KEYS: [&str; 9] = [
+        "delta", "text", "output", "diff", "content", "message", "command", "prompt", "title",
+    ];
+    let params = params?;
+    let text = find_first_string(params, &TEXT_KEYS).or_else(|| {
+        params
+            .get("item")
+            .and_then(|item| find_first_string(item, &TEXT_KEYS))
+    })?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let stream = if canonical.contains("command") || canonical.contains("exec") {
+        "command"
+    } else if canonical.contains("diff") || canonical.contains("patch") {
+        "diff"
+    } else if canonical.contains("tool") {
+        "tool"
+    } else if canonical.contains("reasoning") {
+        "reasoning"
+    } else if canonical.contains("agentmessage") || canonical.contains("message") {
+        "assistant"
+    } else {
+        "codex"
+    };
+    Some((stream.to_owned(), sanitize_ui_text(&text, 4096)))
+}
+
+fn find_first_string(value: &Value, keys: &[&str]) -> Option<String> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    for key in keys {
+        if let Some(text) = map.get(*key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+fn sanitize_ui_text(text: &str, max_chars: usize) -> String {
+    let mut output = String::new();
+    let mut count = 0_usize;
+    for character in text.chars() {
+        if count >= max_chars {
+            break;
+        }
+        match character {
+            '\n' => {
+                output.push('\n');
+                count += 1;
+            }
+            '\t' => {
+                output.push(' ');
+                count += 1;
+            }
+            character if character.is_control() => {}
+            character => {
+                output.push(character);
+                count += 1;
+            }
+        }
+    }
+    output
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CodexRpcStats {
     pub events_emitted: u64,
@@ -831,6 +993,7 @@ pub struct CodexRpcProcess {
     stdin: Mutex<Option<ChildStdin>>,
     receiver: Receiver<NormalizedEvent>,
     sender: SyncSender<NormalizedEvent>,
+    ui_receiver: Receiver<CodexRpcUiEvent>,
     translator: Arc<Mutex<CodexRpcTranslator>>,
     counters: Arc<RpcCounters>,
     shutdown: Arc<AtomicBool>,
@@ -884,6 +1047,7 @@ impl CodexRpcProcess {
 
         let child = Arc::new(Mutex::new(child));
         let (sender, receiver) = mpsc::sync_channel(DEFAULT_RPC_CHANNEL_CAPACITY);
+        let (ui_sender, ui_receiver) = mpsc::sync_channel(DEFAULT_RPC_UI_CHANNEL_CAPACITY);
         let counters = Arc::new(RpcCounters::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
@@ -898,12 +1062,13 @@ impl CodexRpcProcess {
 
         let stdout_handle = {
             let sender = sender.clone();
+            let ui_sender = ui_sender.clone();
             let translator = Arc::clone(&translator);
             let counters = Arc::clone(&counters);
             thread::Builder::new()
                 .name("termibble-codex-stdout".to_owned())
                 .spawn(move || {
-                    stdout_loop(stdout, sender, translator, counters);
+                    stdout_loop(stdout, sender, ui_sender, translator, counters);
                 })
         };
         let stdout_handle = match stdout_handle {
@@ -940,12 +1105,14 @@ impl CodexRpcProcess {
             let exited = Arc::clone(&exited);
             let exit_code = Arc::clone(&exit_code);
             let sender = sender.clone();
+            let ui_sender = ui_sender.clone();
             thread::Builder::new()
                 .name("termibble-codex-monitor".to_owned())
                 .spawn(move || {
                     monitor_child(
                         &child,
                         &sender,
+                        &ui_sender,
                         &translator,
                         &counters,
                         &shutdown,
@@ -971,6 +1138,7 @@ impl CodexRpcProcess {
             stdin: Mutex::new(Some(stdin)),
             receiver,
             sender,
+            ui_receiver,
             translator,
             counters,
             shutdown,
@@ -997,6 +1165,13 @@ impl CodexRpcProcess {
 
     pub fn stats(&self) -> CodexRpcStats {
         self.counters.snapshot()
+    }
+
+    pub fn session_id(&self) -> String {
+        match self.translator.lock() {
+            Ok(translator) => translator.session_id().to_owned(),
+            Err(_) => DEFAULT_CODEX_SESSION_ID.to_owned(),
+        }
     }
 
     pub fn send(&self, message: &JsonRpcMessage) -> Result<(), IpcError> {
@@ -1072,6 +1247,22 @@ impl CodexRpcProcess {
         std::iter::from_fn(|| self.receiver.try_recv().ok()).collect()
     }
 
+    pub fn poll_ui(&self) -> Option<CodexRpcUiEvent> {
+        self.ui_receiver.try_recv().ok()
+    }
+
+    pub fn try_recv_ui(&self) -> Result<CodexRpcUiEvent, TryRecvError> {
+        self.ui_receiver.try_recv()
+    }
+
+    pub fn recv_ui_timeout(&self, timeout: Duration) -> Result<CodexRpcUiEvent, RecvTimeoutError> {
+        self.ui_receiver.recv_timeout(timeout)
+    }
+
+    pub fn drain_ui(&self) -> Vec<CodexRpcUiEvent> {
+        std::iter::from_fn(|| self.ui_receiver.try_recv().ok()).collect()
+    }
+
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Ok(mut stdin) = self.stdin.lock() {
@@ -1114,16 +1305,18 @@ fn kill_child(child: &Arc<Mutex<Child>>) {
 fn stdout_loop(
     stdout: ChildStdout,
     sender: SyncSender<NormalizedEvent>,
+    ui_sender: SyncSender<CodexRpcUiEvent>,
     translator: Arc<Mutex<CodexRpcTranslator>>,
     counters: Arc<RpcCounters>,
 ) {
     let mut reader = BufReader::new(stdout);
-    process_stdout(&mut reader, &sender, &translator, &counters);
+    process_stdout(&mut reader, &sender, &ui_sender, &translator, &counters);
 }
 
 fn process_stdout<R: BufRead>(
     reader: &mut R,
     sender: &SyncSender<NormalizedEvent>,
+    ui_sender: &SyncSender<CodexRpcUiEvent>,
     translator: &Arc<Mutex<CodexRpcTranslator>>,
     counters: &Arc<RpcCounters>,
 ) {
@@ -1136,10 +1329,21 @@ fn process_stdout<R: BufRead>(
             }
             Ok(LineRead::Line(line)) => match JsonRpcMessage::decode_line(&line) {
                 Ok(message) => {
-                    let translation = match translator.lock() {
-                        Ok(mut translator) => translator.translate_inbound(&message, now_unix_ms()),
-                        Err(_) => RpcTranslation::Ignored,
+                    for ui_event in collect_rpc_ui_events(&message) {
+                        let _ = ui_sender.try_send(ui_event);
+                    }
+                    let (translation, session_change) = match translator.lock() {
+                        Ok(mut translator) => {
+                            let previous = translator.session_id().to_owned();
+                            let translation = translator.translate_inbound(&message, now_unix_ms());
+                            let current = translator.session_id().to_owned();
+                            (translation, (current != previous).then_some(current))
+                        }
+                        Err(_) => (RpcTranslation::Ignored, None),
                     };
+                    if let Some(session_id) = session_change {
+                        let _ = ui_sender.try_send(CodexRpcUiEvent::SessionIdChanged(session_id));
+                    }
                     if let RpcTranslation::Event(event) = translation {
                         deliver_event(sender, counters, event);
                     }
@@ -1169,9 +1373,11 @@ fn stderr_loop(mut stderr: impl io::Read, counters: Arc<RpcCounters>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn monitor_child(
     child: &Arc<Mutex<Child>>,
     sender: &SyncSender<NormalizedEvent>,
+    ui_sender: &SyncSender<CodexRpcUiEvent>,
     translator: &Arc<Mutex<CodexRpcTranslator>>,
     counters: &Arc<RpcCounters>,
     shutdown: &Arc<AtomicBool>,
@@ -1189,7 +1395,8 @@ fn monitor_child(
         match wait_result {
             Ok(Some(status)) => {
                 exited.store(true, Ordering::SeqCst);
-                exit_code.store(status.code().unwrap_or(UNKNOWN_EXIT_CODE), Ordering::SeqCst);
+                let code = status.code();
+                exit_code.store(code.unwrap_or(UNKNOWN_EXIT_CODE), Ordering::SeqCst);
                 if !shutdown.load(Ordering::SeqCst) {
                     let translation = match translator.lock() {
                         Ok(mut translator) => {
@@ -1200,6 +1407,10 @@ fn monitor_child(
                     if let RpcTranslation::Event(event) = translation {
                         deliver_event(sender, counters, event);
                     }
+                    let _ = ui_sender.try_send(CodexRpcUiEvent::ChildExited {
+                        code,
+                        success: status.success(),
+                    });
                 }
                 break;
             }
@@ -1256,6 +1467,7 @@ mod tests {
         let translator = Arc::new(Mutex::new(CodexRpcTranslator::new()));
         let counters = Arc::new(RpcCounters::default());
         let (sender, receiver) = mpsc::sync_channel(8);
+        let (ui_sender, ui_receiver) = mpsc::sync_channel(8);
         let mut input = Vec::new();
         input.extend_from_slice(b"not-json\n");
         input.push(b'\n');
@@ -1265,7 +1477,7 @@ mod tests {
         input.push(b'\n');
         let mut reader = BufReader::new(std::io::Cursor::new(input));
 
-        process_stdout(&mut reader, &sender, &translator, &counters);
+        process_stdout(&mut reader, &sender, &ui_sender, &translator, &counters);
 
         let event = receiver.try_recv().expect("translated event");
         assert_eq!(event.agent, AgentSource::Codex);
@@ -1276,5 +1488,53 @@ mod tests {
         assert_eq!(stats.malformed_lines, 1);
         assert_eq!(stats.events_emitted, 1);
         assert_eq!(stats.oversized_lines, 0);
+        assert_eq!(
+            ui_receiver.try_recv().expect("session id ui event"),
+            CodexRpcUiEvent::SessionIdChanged("thread-1".to_owned())
+        );
+        assert!(ui_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn rpc_ui_event_extraction_covers_approvals_transcript_and_errors() {
+        let approval = JsonRpcMessage::decode_line(
+            br#"{"jsonrpc":"2.0","id":99,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","command":"echo SECRET"}}"#,
+        )
+        .expect("decode approval request");
+        let events = collect_rpc_ui_events(&approval);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            CodexRpcUiEvent::ApprovalRequest {
+                request_id,
+                method,
+                summary,
+            } => {
+                assert_eq!(request_id, &json!(99));
+                assert_eq!(method, "item/commandExecution/requestApproval");
+                assert!(summary.contains("echo SECRET"));
+            }
+            other => panic!("unexpected approval event: {other:?}"),
+        }
+
+        let delta = JsonRpcMessage::decode_line(
+            br#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","delta":"hello"}}"#,
+        )
+        .expect("decode delta");
+        assert_eq!(
+            collect_rpc_ui_events(&delta),
+            vec![CodexRpcUiEvent::TranscriptDelta {
+                stream: "assistant".to_owned(),
+                text: "hello".to_owned(),
+            }]
+        );
+
+        let error = JsonRpcMessage::decode_line(
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"boom"}}"#,
+        )
+        .expect("decode error response");
+        assert_eq!(
+            collect_rpc_ui_events(&error),
+            vec![CodexRpcUiEvent::TranscriptLine("[error] boom".to_owned())]
+        );
     }
 }
